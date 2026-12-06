@@ -1,0 +1,18 @@
+#!/bin/sh
+# Reject a commit unless both identities use the repository owner's GitHub noreply address.
+required="5167464+TheMetalMage@users.noreply.github.com"
+
+email_of() {
+  printf '%s\n' "$1" | sed -n 's/.*<\([^>]*\)>.*/\1/p'
+}
+
+author=$(email_of "$(git var GIT_AUTHOR_IDENT)")
+committer=$(email_of "$(git var GIT_COMMITTER_IDENT)")
+
+if [ "$author" != "$required" ] || [ "$committer" != "$required" ]; then
+  echo "Refusing commit. Author and committer email must be $required" >&2
+  echo "Got author <$author> committer <$committer>" >&2
+  echo "Set: git config user.name TheMetalMage" >&2
+  echo "     git config user.email $required" >&2
+  exit 1
+fi
