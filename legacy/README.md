@@ -1,2 +1,1 @@
-# CryptoCPU
-A secure operating environment for local and distributed systems. 
+Original 2016 CryptoCPU stub, kept for history. Not part of the current design.
