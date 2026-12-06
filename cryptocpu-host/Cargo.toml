@@ -1,0 +1,14 @@
+[package]
+name = "cryptocpu-host"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Host binary for the CryptoCPU Phase 0 prototype demo"
+
+[[bin]]
+name = "cryptocpu-host"
+path = "src/main.rs"
+
+[dependencies]
+cryptocpu = { path = "../cryptocpu" }

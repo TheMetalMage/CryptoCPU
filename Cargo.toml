@@ -1,0 +1,3 @@
+[workspace]
+members = ["cryptocpu", "cryptocpu-host"]
+resolver = "2"
