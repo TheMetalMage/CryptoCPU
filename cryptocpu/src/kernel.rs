@@ -1,0 +1,1761 @@
+// Copyright (C) 2026 TheMetalMage
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::{Error, Result};
+use crate::key::{DataRights, Key, KeyKind, SlotView, Weaken};
+use crate::object::{
+    BrandObject, CallFrame, Forwarder, Header, Journal, JournalEntry, Meter, Node, Object, Page,
+    Process, Seal, SpaceBank, OBJECT_COST, PAGE_COST, PAGE_SIZE, SLOT_COUNT,
+};
+use crate::oid::Oid;
+use crate::ser::{self, Reader, Writer};
+use crate::store::Store;
+
+/// Guest program. Phase 0 programs are host functions, not a machine-independent
+/// instruction set. The `Oid` is the simulated current domain.
+pub type Program = fn(&mut Kernel, Oid, &[u8]) -> Result<()>;
+
+/// Arguments for [`Kernel::create_process`], aside from the calling domain and bank.
+#[derive(Clone, Copy, Debug)]
+pub struct NewProcess {
+    pub program: u32,
+    pub badge: u64,
+    pub meter_slot: Option<usize>,
+    pub start_slot: usize,
+    pub slots_slot: usize,
+}
+
+const MAX_JOURNAL_PAYLOAD: usize = 64 * 1024;
+
+/// In-memory capability kernel.
+///
+/// `actor` is the simulated current domain. This prototype does not stop the
+/// host from naming some other domain: the host process is in the trusted base.
+pub struct Kernel {
+    objects: BTreeMap<Oid, Object>,
+    next_oid: u128,
+    next_brand: u64,
+    committed_generation: u64,
+    journal_seq: u64,
+    root: Oid,
+    programs: BTreeMap<u32, Program>,
+}
+
+impl Kernel {
+    /// Primordial space bank in root slot 0, with `quota` bytes left to allocate.
+    pub fn boot(quota: u64) -> Self {
+        let mut kernel = Self {
+            objects: BTreeMap::new(),
+            next_oid: 1,
+            next_brand: 1,
+            committed_generation: 0,
+            journal_seq: 0,
+            root: Oid(0),
+            programs: BTreeMap::new(),
+        };
+        let bank = kernel.alloc_oid();
+        kernel.objects.insert(
+            bank,
+            Object::SpaceBank(SpaceBank {
+                header: Header::primordial(),
+                remaining: quota,
+                parent: None,
+                allocated: Vec::new(),
+            }),
+        );
+        let slots = kernel.alloc_oid();
+        let mut node = Node::empty(Header::primordial());
+        node.slots[0] = Some(Key::bank(bank, 1));
+        kernel.objects.insert(slots, Object::Node(Box::new(node)));
+        let root = kernel.alloc_oid();
+        kernel.objects.insert(
+            root,
+            Object::Process(Process {
+                header: Header::primordial(),
+                slots,
+                program: 0,
+                meter: None,
+                next_resume: 1,
+                call: None,
+            }),
+        );
+        kernel.root = root;
+        kernel
+    }
+
+    pub fn root(&self) -> Oid {
+        self.root
+    }
+
+    pub fn committed_generation(&self) -> u64 {
+        self.committed_generation
+    }
+
+    pub fn register_program(&mut self, id: u32, program: Program) {
+        self.programs.insert(id, program);
+    }
+
+    pub fn describe_slot(&self, actor: Oid, slot: usize) -> Result<Option<SlotView>> {
+        let index = idx(slot)?;
+        let slots = self.slots_of(actor)?;
+        let key = self.node_slot(slots, index)?;
+        Ok(key.map(|key| SlotView {
+            target: key.oid,
+            label: key.kind.label(),
+            sensory: key.sensory,
+        }))
+    }
+
+    pub fn create_page(&mut self, actor: Oid, bank_slot: usize, dest_slot: usize) -> Result<Oid> {
+        let bank = self.bank_key(actor, bank_slot)?;
+        let oid = self.mint(bank, PAGE_COST, |header| {
+            Object::Page(Page {
+                header,
+                data: vec![0; PAGE_SIZE],
+            })
+        })?;
+        self.set_slot(
+            actor,
+            dest_slot,
+            Some(Key::page(oid, 1, DataRights::ReadWrite)),
+        )?;
+        Ok(oid)
+    }
+
+    pub fn create_node(&mut self, actor: Oid, bank_slot: usize, dest_slot: usize) -> Result<Oid> {
+        let bank = self.bank_key(actor, bank_slot)?;
+        let oid = self.mint(bank, OBJECT_COST, |header| {
+            Object::Node(Box::new(Node::empty(header)))
+        })?;
+        self.set_slot(
+            actor,
+            dest_slot,
+            Some(Key::node(oid, 1, DataRights::ReadWrite)),
+        )?;
+        Ok(oid)
+    }
+
+    pub fn create_meter(
+        &mut self,
+        actor: Oid,
+        bank_slot: usize,
+        allowance: u64,
+        dest_slot: usize,
+    ) -> Result<Oid> {
+        let bank = self.bank_key(actor, bank_slot)?;
+        let oid = self.mint(bank, OBJECT_COST, |header| {
+            Object::Meter(Meter {
+                header,
+                remaining: allowance,
+            })
+        })?;
+        self.set_slot(actor, dest_slot, Some(meter_key(oid)))?;
+        Ok(oid)
+    }
+
+    pub fn create_journal(
+        &mut self,
+        actor: Oid,
+        bank_slot: usize,
+        dest_slot: usize,
+    ) -> Result<Oid> {
+        let bank = self.bank_key(actor, bank_slot)?;
+        let oid = self.mint(bank, OBJECT_COST, |header| {
+            Object::Journal(Journal {
+                header,
+                entries: Vec::new(),
+            })
+        })?;
+        self.set_slot(actor, dest_slot, Some(journal_key(oid)))?;
+        Ok(oid)
+    }
+
+    pub fn create_forwarder(
+        &mut self,
+        actor: Oid,
+        bank_slot: usize,
+        target_slot: usize,
+        dest_slot: usize,
+    ) -> Result<Oid> {
+        let bank = self.bank_key(actor, bank_slot)?;
+        let target = self.slot_key(actor, target_slot)?;
+        if matches!(target.kind, KeyKind::Resume { .. }) {
+            return Err(Error::NotCopyable);
+        }
+        let oid = self.mint(bank, OBJECT_COST, |header| {
+            Object::Forwarder(Forwarder {
+                header,
+                enabled: true,
+                target: Some(target),
+            })
+        })?;
+        self.set_slot(actor, dest_slot, Some(forwarder_key(oid)))?;
+        Ok(oid)
+    }
+
+    pub fn create_space_bank(
+        &mut self,
+        actor: Oid,
+        parent_slot: usize,
+        quota: u64,
+        dest_slot: usize,
+    ) -> Result<Oid> {
+        let parent = self.bank_key(actor, parent_slot)?;
+        let reserve = OBJECT_COST.saturating_add(quota);
+        self.debit(parent.oid, reserve)?;
+        let oid = self.alloc_oid();
+        self.objects.insert(
+            oid,
+            Object::SpaceBank(SpaceBank {
+                header: Header::minted(parent.oid, OBJECT_COST),
+                remaining: quota,
+                parent: Some(parent.oid),
+                allocated: Vec::new(),
+            }),
+        );
+        self.register_child(parent.oid, oid);
+        self.set_slot(actor, dest_slot, Some(Key::bank(oid, 1)))?;
+        Ok(oid)
+    }
+
+    pub fn create_process(
+        &mut self,
+        actor: Oid,
+        bank_slot: usize,
+        spec: NewProcess,
+    ) -> Result<Oid> {
+        if spec.start_slot == spec.slots_slot {
+            return Err(Error::Bounds);
+        }
+        let bank = self.bank_key(actor, bank_slot)?;
+        let meter = match spec.meter_slot {
+            None => None,
+            Some(slot) => {
+                let key = self.effective(self.slot_key(actor, slot)?)?;
+                if key.sensory || !matches!(key.kind, KeyKind::Meter) {
+                    return Err(if key.sensory {
+                        Error::InsufficientRights
+                    } else {
+                        Error::WrongType { expected: "meter" }
+                    });
+                }
+                let _ = self.lookup(key)?;
+                Some(key.oid)
+            }
+        };
+        let slots = self.mint(bank, OBJECT_COST, |header| {
+            Object::Node(Box::new(Node::empty(header)))
+        })?;
+        let proc = self.mint(bank, OBJECT_COST, |header| {
+            Object::Process(Process {
+                header,
+                slots,
+                program: spec.program,
+                meter,
+                next_resume: 1,
+                call: None,
+            })
+        })?;
+        self.set_slot(
+            actor,
+            spec.start_slot,
+            Some(Key::start(proc, 1, spec.badge)),
+        )?;
+        self.set_slot(
+            actor,
+            spec.slots_slot,
+            Some(Key::node(slots, 1, DataRights::ReadWrite)),
+        )?;
+        Ok(proc)
+    }
+
+    pub fn create_sealer_pair(
+        &mut self,
+        actor: Oid,
+        bank_slot: usize,
+        sealer_slot: usize,
+        unsealer_slot: usize,
+    ) -> Result<()> {
+        if sealer_slot == unsealer_slot {
+            return Err(Error::Bounds);
+        }
+        let bank = self.bank_key(actor, bank_slot)?;
+        let brand = self.next_brand;
+        self.next_brand += 1;
+        let sealer = self.mint(bank, OBJECT_COST, |header| {
+            Object::Sealer(BrandObject { header, brand })
+        })?;
+        let unsealer = self.mint(bank, OBJECT_COST, |header| {
+            Object::Unsealer(BrandObject { header, brand })
+        })?;
+        self.set_slot(actor, sealer_slot, Some(sealer_key(sealer)))?;
+        self.set_slot(actor, unsealer_slot, Some(unsealer_key(unsealer)))?;
+        Ok(())
+    }
+
+    pub fn seal(
+        &mut self,
+        actor: Oid,
+        sealer_slot: usize,
+        src_slot: usize,
+        bank_slot: usize,
+        dest_slot: usize,
+    ) -> Result<Oid> {
+        let sealer = self.effective(self.slot_key(actor, sealer_slot)?)?;
+        if sealer.sensory {
+            return Err(Error::InsufficientRights);
+        }
+        let brand = match self.lookup(sealer)? {
+            Object::Sealer(obj) => obj.brand,
+            _ => return Err(Error::WrongType { expected: "sealer" }),
+        };
+        let inner = self.slot_key(actor, src_slot)?;
+        if matches!(inner.kind, KeyKind::Resume { .. }) {
+            return Err(Error::NotCopyable);
+        }
+        let bank = self.bank_key(actor, bank_slot)?;
+        let oid = self.mint(bank, OBJECT_COST, |header| {
+            Object::Seal(Seal {
+                header,
+                brand,
+                inner,
+            })
+        })?;
+        self.set_slot(actor, dest_slot, Some(seal_key(oid)))?;
+        Ok(oid)
+    }
+
+    pub fn unseal(
+        &mut self,
+        actor: Oid,
+        unsealer_slot: usize,
+        seal_slot: usize,
+        dest_slot: usize,
+    ) -> Result<()> {
+        let unsealer = self.effective(self.slot_key(actor, unsealer_slot)?)?;
+        if unsealer.sensory {
+            return Err(Error::InsufficientRights);
+        }
+        let brand = match self.lookup(unsealer)? {
+            Object::Unsealer(obj) => obj.brand,
+            _ => {
+                return Err(Error::WrongType {
+                    expected: "unsealer",
+                })
+            }
+        };
+        let sealed = self.effective(self.slot_key(actor, seal_slot)?)?;
+        if !matches!(sealed.kind, KeyKind::Seal) {
+            return Err(Error::WrongType { expected: "seal" });
+        }
+        let inner = match self.lookup(sealed)? {
+            Object::Seal(obj) if obj.brand == brand => obj.inner,
+            Object::Seal(_) => return Err(Error::SealedBrandMismatch),
+            _ => return Err(Error::WrongType { expected: "seal" }),
+        };
+        self.set_slot(actor, dest_slot, Some(inner))
+    }
+
+    pub fn copy_key(&mut self, actor: Oid, from: usize, to: usize, weaken: Weaken) -> Result<()> {
+        let key = self.slot_key(actor, from)?;
+        if matches!(key.kind, KeyKind::Resume { .. }) {
+            return Err(Error::NotCopyable);
+        }
+        let key = key.weaken(weaken)?;
+        self.set_slot(actor, to, Some(key))
+    }
+
+    pub fn move_key(&mut self, actor: Oid, from: usize, to: usize) -> Result<()> {
+        let key = self.slot_key(actor, from)?;
+        self.set_slot(actor, to, Some(key))?;
+        if from != to {
+            self.set_slot(actor, from, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_slot(&mut self, actor: Oid, slot: usize) -> Result<()> {
+        let _ = self.slots_of(actor)?;
+        self.set_slot(actor, slot, None)
+    }
+
+    pub fn fetch_key(
+        &mut self,
+        actor: Oid,
+        node_slot: usize,
+        index: usize,
+        dest_slot: usize,
+    ) -> Result<()> {
+        let node_key = self.effective(self.slot_key(actor, node_slot)?)?;
+        let rights = match node_key.kind {
+            KeyKind::Node(rights) => rights,
+            _ => return Err(Error::WrongType { expected: "node" }),
+        };
+        let index = idx(index)?;
+        let inner = {
+            let obj = self.lookup(node_key)?;
+            let Object::Node(node) = obj else {
+                return Err(Error::WrongType { expected: "node" });
+            };
+            let Some(inner) = node.slots[index] else {
+                return Err(Error::EmptySlot);
+            };
+            if rights == DataRights::Sense {
+                inner.as_sensory()
+            } else {
+                inner
+            }
+        };
+        self.set_slot(actor, dest_slot, Some(inner))
+    }
+
+    pub fn store_key(
+        &mut self,
+        actor: Oid,
+        node_slot: usize,
+        index: usize,
+        src_slot: usize,
+    ) -> Result<()> {
+        let node_key = self.effective(self.slot_key(actor, node_slot)?)?;
+        match node_key.kind {
+            KeyKind::Node(DataRights::ReadWrite) if !node_key.sensory => {}
+            KeyKind::Node(_) => return Err(Error::InsufficientRights),
+            _ => return Err(Error::WrongType { expected: "node" }),
+        }
+        let src = self.slot_key(actor, src_slot)?;
+        if matches!(src.kind, KeyKind::Resume { .. }) {
+            return Err(Error::NotCopyable);
+        }
+        let index = idx(index)?;
+        let _ = self.lookup(node_key)?;
+        match self.objects.get_mut(&node_key.oid) {
+            Some(Object::Node(node)) if node.header.alloc == node_key.alloc => {
+                node.slots[index] = Some(src);
+                Ok(())
+            }
+            Some(Object::Node(_)) | Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
+            Some(_) => Err(Error::WrongType { expected: "node" }),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    pub fn read_page(&self, actor: Oid, slot: usize, offset: usize, len: usize) -> Result<Vec<u8>> {
+        let key = self.effective(self.slot_key(actor, slot)?)?;
+        if !matches!(key.kind, KeyKind::Page(_)) {
+            return Err(Error::WrongType { expected: "page" });
+        }
+        let end = offset.checked_add(len).ok_or(Error::Bounds)?;
+        let Object::Page(page) = self.lookup(key)? else {
+            return Err(Error::WrongType { expected: "page" });
+        };
+        if end > page.data.len() {
+            return Err(Error::Bounds);
+        }
+        Ok(page.data[offset..end].to_vec())
+    }
+
+    pub fn write_page(
+        &mut self,
+        actor: Oid,
+        slot: usize,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        let key = self.effective(self.slot_key(actor, slot)?)?;
+        match key.kind {
+            KeyKind::Page(DataRights::ReadWrite) if !key.sensory => {}
+            KeyKind::Page(_) => return Err(Error::InsufficientRights),
+            _ => return Err(Error::WrongType { expected: "page" }),
+        }
+        let end = offset.checked_add(data.len()).ok_or(Error::Bounds)?;
+        match self.objects.get_mut(&key.oid) {
+            Some(Object::Page(page)) if page.header.alloc == key.alloc => {
+                if end > page.data.len() {
+                    return Err(Error::Bounds);
+                }
+                page.data[offset..end].copy_from_slice(data);
+                Ok(())
+            }
+            Some(Object::Page(_)) | Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
+            Some(_) => Err(Error::WrongType { expected: "page" }),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    pub fn disable_forwarder(&mut self, actor: Oid, slot: usize) -> Result<()> {
+        let key = self.slot_key(actor, slot)?;
+        if key.sensory || !matches!(key.kind, KeyKind::Forwarder) {
+            return Err(if matches!(key.kind, KeyKind::Forwarder) {
+                Error::InsufficientRights
+            } else {
+                Error::WrongType {
+                    expected: "forwarder",
+                }
+            });
+        }
+        match self.objects.get_mut(&key.oid) {
+            Some(Object::Forwarder(fwd)) if fwd.header.alloc == key.alloc => {
+                fwd.enabled = false;
+                Ok(())
+            }
+            Some(Object::Forwarder(_)) | Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
+            Some(_) => Err(Error::WrongType {
+                expected: "forwarder",
+            }),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    /// Destroy the object named directly by the key in `slot`.
+    ///
+    /// Forwarders are not followed: destroying a forwarder key revokes that
+    /// indirection, and does not destroy the target.
+    pub fn destroy(&mut self, actor: Oid, slot: usize) -> Result<()> {
+        let key = self.slot_key(actor, slot)?;
+        if key.sensory {
+            return Err(Error::InsufficientRights);
+        }
+        let _ = self.lookup(key)?;
+        match key.kind {
+            KeyKind::Page(DataRights::ReadWrite) | KeyKind::Node(DataRights::ReadWrite) => {}
+            KeyKind::Forwarder
+            | KeyKind::SpaceBank
+            | KeyKind::Meter
+            | KeyKind::Sealer
+            | KeyKind::Unsealer
+            | KeyKind::Seal
+            | KeyKind::Journal => {}
+            KeyKind::Page(_) | KeyKind::Node(_) => return Err(Error::InsufficientRights),
+            KeyKind::Start { .. } | KeyKind::Resume { .. } => {
+                return Err(Error::InsufficientRights)
+            }
+        }
+        self.destroy_oid(key.oid)
+    }
+
+    pub fn call(
+        &mut self,
+        actor: Oid,
+        slot: usize,
+        message: &[u8],
+        pass: &[usize],
+    ) -> Result<Vec<u8>> {
+        self.invoke(actor, slot, message, pass, true)
+    }
+
+    pub fn send(&mut self, actor: Oid, slot: usize, message: &[u8], pass: &[usize]) -> Result<()> {
+        self.invoke(actor, slot, message, pass, false).map(|_| ())
+    }
+
+    pub fn reply(&mut self, actor: Oid, resume_slot: usize, message: &[u8]) -> Result<()> {
+        let key = self.slot_key(actor, resume_slot)?;
+        if key.sensory {
+            return Err(Error::InsufficientRights);
+        }
+        let KeyKind::Resume { nonce } = key.kind else {
+            return Err(Error::WrongType { expected: "resume" });
+        };
+        {
+            let caller = match self.objects.get(&key.oid) {
+                Some(Object::Process(proc)) if proc.header.alloc == key.alloc => proc,
+                Some(Object::Process(_)) | Some(Object::Tombstone { .. }) => {
+                    return Err(Error::StaleKey)
+                }
+                Some(_) => {
+                    return Err(Error::WrongType {
+                        expected: "process",
+                    })
+                }
+                None => return Err(Error::MissingObject),
+            };
+            let Some(call) = &caller.call else {
+                return Err(Error::NotResumable);
+            };
+            if call.consumed || call.nonce != nonce {
+                return Err(Error::ResumeConsumed);
+            }
+        }
+        self.set_slot(actor, resume_slot, None)?;
+        let Some(Object::Process(proc)) = self.objects.get_mut(&key.oid) else {
+            return Err(Error::MissingObject);
+        };
+        let Some(call) = proc.call.as_mut() else {
+            return Err(Error::NotResumable);
+        };
+        call.consumed = true;
+        call.reply = Some(message.to_vec());
+        Ok(())
+    }
+
+    pub fn journal_note(
+        &mut self,
+        actor: Oid,
+        slot: usize,
+        payload: &[u8],
+        store: &mut Store,
+    ) -> Result<u64> {
+        self.append_journal(actor, slot, 1, 0, payload, store)
+    }
+
+    pub fn journal_intent(
+        &mut self,
+        actor: Oid,
+        slot: usize,
+        token: u64,
+        payload: &[u8],
+        store: &mut Store,
+    ) -> Result<u64> {
+        self.append_journal(actor, slot, 2, token, payload, store)
+    }
+
+    pub fn journal_complete(
+        &mut self,
+        actor: Oid,
+        slot: usize,
+        token: u64,
+        store: &mut Store,
+    ) -> Result<u64> {
+        self.append_journal(actor, slot, 3, token, &[], store)
+    }
+
+    pub fn open_intents(&self, actor: Oid, slot: usize) -> Result<Vec<u64>> {
+        let key = self.effective(self.slot_key(actor, slot)?)?;
+        if !matches!(key.kind, KeyKind::Journal) {
+            return Err(Error::WrongType {
+                expected: "journal",
+            });
+        }
+        let Object::Journal(journal) = self.lookup(key)? else {
+            return Err(Error::WrongType {
+                expected: "journal",
+            });
+        };
+        let mut done = BTreeSet::new();
+        let mut opened = Vec::new();
+        for entry in &journal.entries {
+            match entry {
+                JournalEntry::IntentDone { token, .. } => {
+                    done.insert(*token);
+                }
+                JournalEntry::Intent { token, .. } => opened.push(*token),
+                JournalEntry::Note { .. } => {}
+            }
+        }
+        opened.retain(|token| !done.contains(token));
+        Ok(opened)
+    }
+
+    pub fn journal_notes(&self, actor: Oid, slot: usize) -> Result<Vec<Vec<u8>>> {
+        let key = self.effective(self.slot_key(actor, slot)?)?;
+        if !matches!(key.kind, KeyKind::Journal) {
+            return Err(Error::WrongType {
+                expected: "journal",
+            });
+        }
+        let Object::Journal(journal) = self.lookup(key)? else {
+            return Err(Error::WrongType {
+                expected: "journal",
+            });
+        };
+        let mut notes = Vec::new();
+        for entry in &journal.entries {
+            if let JournalEntry::Note { payload, .. } = entry {
+                notes.push(payload.clone());
+            }
+        }
+        Ok(notes)
+    }
+
+    pub fn checkpoint(&mut self, store: &mut Store) -> Result<u64> {
+        self.ensure_quiescent()?;
+        let generation = self.committed_generation + 1;
+        let image = self.encode_image(generation)?;
+        store.commit_image(generation, &image)?;
+        self.committed_generation = generation;
+        Ok(generation)
+    }
+
+    pub fn recover(store: &Store) -> Result<Self> {
+        let image = store.read_committed()?;
+        let mut kernel = Self::decode_image(&image)?;
+        for payload in ser::decode_frames(&store.read_journal()?) {
+            kernel.replay_record(&payload)?;
+        }
+        Ok(kernel)
+    }
+
+    /// Objects this domain can name by following the keys it holds.
+    pub fn reachable_from(&self, actor: Oid) -> Result<Vec<Oid>> {
+        let _ = self.slots_of(actor)?;
+        let mut reached = BTreeSet::new();
+        for key in self.seed_keys(actor)? {
+            reached.extend(self.walk_authority(key));
+        }
+        Ok(reached.into_iter().collect())
+    }
+
+    /// Live objects that contain a key naming `target`.
+    pub fn holders_of(&self, target: Oid) -> Vec<Oid> {
+        let mut holders = Vec::new();
+        for (oid, object) in &self.objects {
+            let holds = match object {
+                Object::Node(node) => node
+                    .slots
+                    .iter()
+                    .flatten()
+                    .any(|key| self.names(*key, target)),
+                Object::Forwarder(fwd) => fwd.target.is_some_and(|key| self.names(key, target)),
+                Object::Seal(seal) => self.names(seal.inner, target),
+                _ => false,
+            };
+            if holds {
+                holders.push(*oid);
+            }
+        }
+        holders
+    }
+
+    fn seed_keys(&self, actor: Oid) -> Result<Vec<Key>> {
+        let slots = self.slots_of(actor)?;
+        let mut keys = Vec::new();
+        for index in 0..SLOT_COUNT {
+            if let Some(key) = self.node_slot(slots, index)? {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
+    fn walk_authority(&self, seed: Key) -> BTreeSet<Oid> {
+        let mut stack = vec![seed];
+        let mut reached = BTreeSet::new();
+        let mut walked_nodes = BTreeSet::new();
+        let mut walked_forwarders = BTreeSet::new();
+        let mut brands = BTreeSet::new();
+        let mut seals = Vec::new();
+        let mut opened_seals = BTreeSet::new();
+        loop {
+            while let Some(key) = stack.pop() {
+                if self.lookup(key).is_err() {
+                    continue;
+                }
+                reached.insert(key.oid);
+                match key.kind {
+                    KeyKind::Node(_) => {
+                        if walked_nodes.insert(key.oid) {
+                            if let Some(Object::Node(node)) = self.objects.get(&key.oid) {
+                                stack.extend(node.slots.iter().flatten().copied());
+                            }
+                        }
+                    }
+                    KeyKind::Forwarder => {
+                        if walked_forwarders.insert(key.oid) {
+                            if let Some(Object::Forwarder(fwd)) = self.objects.get(&key.oid) {
+                                if fwd.enabled {
+                                    if let Some(target) = fwd.target {
+                                        stack.push(target);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    KeyKind::Unsealer => {
+                        if let Some(Object::Unsealer(obj)) = self.objects.get(&key.oid) {
+                            brands.insert(obj.brand);
+                        }
+                    }
+                    KeyKind::Seal => {
+                        if let Some(Object::Seal(seal)) = self.objects.get(&key.oid) {
+                            seals.push((key.oid, seal.brand, seal.inner));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut progressed = false;
+            for (oid, brand, inner) in &seals {
+                if brands.contains(brand) && opened_seals.insert(*oid) {
+                    stack.push(*inner);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        reached
+    }
+
+    fn names(&self, key: Key, target: Oid) -> bool {
+        key.oid == target && self.lookup(key).is_ok()
+    }
+
+    fn invoke(
+        &mut self,
+        actor: Oid,
+        slot: usize,
+        message: &[u8],
+        pass: &[usize],
+        wants_reply: bool,
+    ) -> Result<Vec<u8>> {
+        self.charge_meter(actor)?;
+        let key = self.effective(self.slot_key(actor, slot)?)?;
+        if key.sensory {
+            return Err(Error::InsufficientRights);
+        }
+        let KeyKind::Start { .. } = key.kind else {
+            return Err(Error::WrongType { expected: "start" });
+        };
+        let program_id = match self.lookup(key)? {
+            Object::Process(proc) => proc.program,
+            _ => {
+                return Err(Error::WrongType {
+                    expected: "process",
+                })
+            }
+        };
+        let passed = self.collect_pass(actor, pass)?;
+        let resume = if wants_reply {
+            let (nonce, alloc) = self.begin_call(actor)?;
+            Some(Key {
+                oid: actor,
+                alloc,
+                kind: KeyKind::Resume { nonce },
+                sensory: false,
+            })
+        } else {
+            None
+        };
+        self.deposit(key.oid, resume, &passed)?;
+        let Some(program) = self.programs.get(&program_id).copied() else {
+            if wants_reply {
+                self.abort_call(actor);
+            }
+            return Err(Error::ProgramMissing(program_id));
+        };
+        let ran = program(self, key.oid, message);
+        if !wants_reply {
+            return ran.map(|_| Vec::new());
+        }
+        match ran {
+            Ok(()) => self.take_reply(actor),
+            Err(err) => {
+                self.abort_call(actor);
+                Err(err)
+            }
+        }
+    }
+
+    fn collect_pass(&self, actor: Oid, pass: &[usize]) -> Result<Vec<Key>> {
+        if pass.len() > SLOT_COUNT {
+            return Err(Error::Bounds);
+        }
+        let mut keys = Vec::with_capacity(pass.len());
+        for slot in pass {
+            let key = self.slot_key(actor, *slot)?;
+            if matches!(key.kind, KeyKind::Resume { .. }) {
+                return Err(Error::NotCopyable);
+            }
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
+    fn deposit(&mut self, callee: Oid, resume: Option<Key>, passed: &[Key]) -> Result<()> {
+        let start = usize::from(resume.is_some());
+        if start + passed.len() > SLOT_COUNT {
+            return Err(Error::Bounds);
+        }
+        if let Some(resume) = resume {
+            self.set_slot(callee, 0, Some(resume))?;
+        }
+        for (offset, key) in passed.iter().enumerate() {
+            self.set_slot(callee, start + offset, Some(*key))?;
+        }
+        Ok(())
+    }
+
+    fn begin_call(&mut self, caller: Oid) -> Result<(u64, u64)> {
+        let Some(Object::Process(proc)) = self.objects.get_mut(&caller) else {
+            return Err(Error::WrongType {
+                expected: "process",
+            });
+        };
+        if proc.call.is_some() {
+            return Err(Error::Busy);
+        }
+        let nonce = proc.next_resume;
+        proc.next_resume = proc.next_resume.wrapping_add(1);
+        let alloc = proc.header.alloc;
+        proc.call = Some(CallFrame {
+            nonce,
+            consumed: false,
+            reply: None,
+        });
+        Ok((nonce, alloc))
+    }
+
+    fn take_reply(&mut self, caller: Oid) -> Result<Vec<u8>> {
+        let Some(Object::Process(proc)) = self.objects.get_mut(&caller) else {
+            return Err(Error::MissingObject);
+        };
+        let Some(call) = proc.call.take() else {
+            return Err(Error::NoReply);
+        };
+        if !call.consumed {
+            return Err(Error::NoReply);
+        }
+        call.reply.ok_or(Error::NoReply)
+    }
+
+    fn abort_call(&mut self, caller: Oid) {
+        if let Some(Object::Process(proc)) = self.objects.get_mut(&caller) {
+            proc.call = None;
+        }
+    }
+
+    fn charge_meter(&mut self, actor: Oid) -> Result<()> {
+        let meter = match self.objects.get(&actor) {
+            Some(Object::Process(proc)) => proc.meter,
+            Some(Object::Tombstone { .. }) => return Err(Error::StaleKey),
+            Some(_) => {
+                return Err(Error::WrongType {
+                    expected: "process",
+                })
+            }
+            None => return Err(Error::MissingObject),
+        };
+        let Some(meter) = meter else {
+            return Ok(());
+        };
+        match self.objects.get_mut(&meter) {
+            Some(Object::Meter(obj)) => {
+                if obj.remaining == 0 {
+                    return Err(Error::MeterExhausted);
+                }
+                obj.remaining -= 1;
+                Ok(())
+            }
+            Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
+            Some(_) => Err(Error::WrongType { expected: "meter" }),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    fn append_journal(
+        &mut self,
+        actor: Oid,
+        slot: usize,
+        kind: u8,
+        token: u64,
+        payload: &[u8],
+        store: &mut Store,
+    ) -> Result<u64> {
+        if payload.len() > MAX_JOURNAL_PAYLOAD {
+            return Err(Error::Bounds);
+        }
+        let key = self.effective(self.slot_key(actor, slot)?)?;
+        if key.sensory || !matches!(key.kind, KeyKind::Journal) {
+            return Err(if matches!(key.kind, KeyKind::Journal) {
+                Error::InsufficientRights
+            } else {
+                Error::WrongType {
+                    expected: "journal",
+                }
+            });
+        }
+        let _ = self.lookup(key)?;
+        let seq = self.journal_seq + 1;
+        let record = encode_log(seq, key.oid, kind, token, payload);
+        store.append_journal(&ser::frame(&record))?;
+        self.journal_seq = seq;
+        let entry = decode_entry(kind, seq, token, payload)?;
+        match self.objects.get_mut(&key.oid) {
+            Some(Object::Journal(journal)) if journal.header.alloc == key.alloc => {
+                journal.entries.push(entry);
+                Ok(seq)
+            }
+            _ => Err(Error::StaleKey),
+        }
+    }
+
+    fn replay_record(&mut self, payload: &[u8]) -> Result<()> {
+        let (seq, journal, entry) = decode_log(payload)?;
+        if seq <= self.journal_seq {
+            return Ok(());
+        }
+        self.journal_seq = seq;
+        if let Some(Object::Journal(obj)) = self.objects.get_mut(&journal) {
+            obj.entries.push(entry);
+        }
+        Ok(())
+    }
+
+    fn ensure_quiescent(&self) -> Result<()> {
+        for object in self.objects.values() {
+            if let Object::Process(proc) = object {
+                if proc.call.is_some() {
+                    return Err(Error::Busy);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn destroy_oid(&mut self, oid: Oid) -> Result<()> {
+        let is_bank = match self.objects.get(&oid) {
+            None => return Err(Error::MissingObject),
+            Some(Object::Tombstone { .. }) => return Ok(()),
+            Some(Object::SpaceBank(_)) => true,
+            Some(_) => false,
+        };
+        if is_bank {
+            let children = match self.objects.get(&oid) {
+                Some(Object::SpaceBank(bank)) => bank.allocated.clone(),
+                _ => Vec::new(),
+            };
+            for child in children {
+                if child != oid {
+                    self.destroy_oid(child)?;
+                }
+            }
+        }
+        let (parent, refund, alloc) = match self.objects.get(&oid) {
+            Some(Object::Tombstone { .. }) => return Ok(()),
+            Some(Object::SpaceBank(bank)) => (
+                bank.parent,
+                bank.remaining.saturating_add(bank.header.cost),
+                bank.header.alloc,
+            ),
+            Some(object) => {
+                let header = object.header();
+                (header.bank, header.cost, header.alloc)
+            }
+            None => return Err(Error::MissingObject),
+        };
+        if let Some(parent) = parent {
+            self.credit(parent, refund);
+            self.unlink(parent, oid);
+        }
+        self.objects.insert(
+            oid,
+            Object::Tombstone {
+                alloc: alloc.saturating_add(1),
+            },
+        );
+        Ok(())
+    }
+
+    fn effective(&self, mut key: Key) -> Result<Key> {
+        let mut sensory = key.sensory;
+        for _ in 0..32 {
+            if !matches!(key.kind, KeyKind::Forwarder) {
+                break;
+            }
+            let target = match self.lookup(key)? {
+                Object::Forwarder(fwd) if fwd.enabled => fwd.target.ok_or(Error::Revoked)?,
+                Object::Forwarder(_) => return Err(Error::Revoked),
+                _ => {
+                    return Err(Error::WrongType {
+                        expected: "forwarder",
+                    })
+                }
+            };
+            sensory = sensory || target.sensory;
+            key = target;
+        }
+        if matches!(key.kind, KeyKind::Forwarder) {
+            return Err(Error::Revoked);
+        }
+        if sensory {
+            key = key.as_sensory();
+        }
+        let _ = self.lookup(key)?;
+        Ok(key)
+    }
+
+    fn bank_key(&self, actor: Oid, slot: usize) -> Result<Key> {
+        let key = self.effective(self.slot_key(actor, slot)?)?;
+        if key.sensory || !matches!(key.kind, KeyKind::SpaceBank) {
+            return Err(if matches!(key.kind, KeyKind::SpaceBank) {
+                Error::InsufficientRights
+            } else {
+                Error::WrongType {
+                    expected: "space bank",
+                }
+            });
+        }
+        let _ = self.lookup(key)?;
+        Ok(key)
+    }
+
+    fn mint(&mut self, bank: Key, cost: u64, build: impl FnOnce(Header) -> Object) -> Result<Oid> {
+        self.debit(bank.oid, cost)?;
+        let oid = self.alloc_oid();
+        self.objects
+            .insert(oid, build(Header::minted(bank.oid, cost)));
+        self.register_child(bank.oid, oid);
+        Ok(oid)
+    }
+
+    fn debit(&mut self, bank: Oid, cost: u64) -> Result<()> {
+        match self.objects.get_mut(&bank) {
+            Some(Object::SpaceBank(obj)) => {
+                if obj.remaining < cost {
+                    return Err(Error::QuotaExhausted);
+                }
+                obj.remaining -= cost;
+                Ok(())
+            }
+            Some(_) => Err(Error::WrongType {
+                expected: "space bank",
+            }),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    fn credit(&mut self, bank: Oid, amount: u64) {
+        if let Some(Object::SpaceBank(obj)) = self.objects.get_mut(&bank) {
+            obj.remaining = obj.remaining.saturating_add(amount);
+        }
+    }
+
+    fn unlink(&mut self, bank: Oid, child: Oid) {
+        if let Some(Object::SpaceBank(obj)) = self.objects.get_mut(&bank) {
+            obj.allocated.retain(|oid| *oid != child);
+        }
+    }
+
+    fn register_child(&mut self, bank: Oid, child: Oid) {
+        if let Some(Object::SpaceBank(obj)) = self.objects.get_mut(&bank) {
+            obj.allocated.push(child);
+        }
+    }
+
+    fn alloc_oid(&mut self) -> Oid {
+        let oid = Oid(self.next_oid);
+        self.next_oid += 1;
+        oid
+    }
+
+    fn slots_of(&self, actor: Oid) -> Result<Oid> {
+        match self.objects.get(&actor) {
+            Some(Object::Process(proc)) => Ok(proc.slots),
+            Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
+            Some(_) => Err(Error::WrongType {
+                expected: "process",
+            }),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    fn slot_key(&self, actor: Oid, slot: usize) -> Result<Key> {
+        let index = idx(slot)?;
+        let slots = self.slots_of(actor)?;
+        self.node_slot(slots, index)?.ok_or(Error::EmptySlot)
+    }
+
+    fn node_slot(&self, node: Oid, index: usize) -> Result<Option<Key>> {
+        match self.objects.get(&node) {
+            Some(Object::Node(obj)) => Ok(obj.slots[index]),
+            Some(_) => Err(Error::WrongType { expected: "node" }),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    fn set_slot(&mut self, actor: Oid, slot: usize, key: Option<Key>) -> Result<()> {
+        let index = idx(slot)?;
+        let slots = self.slots_of(actor)?;
+        match self.objects.get_mut(&slots) {
+            Some(Object::Node(node)) => {
+                node.slots[index] = key;
+                Ok(())
+            }
+            Some(_) => Err(Error::WrongType { expected: "node" }),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    fn lookup(&self, key: Key) -> Result<&Object> {
+        match self.objects.get(&key.oid) {
+            Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
+            Some(object) if object.alloc() != key.alloc => Err(Error::StaleKey),
+            Some(object) => Ok(object),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    fn encode_image(&self, generation: u64) -> Result<Vec<u8>> {
+        let mut w = Writer::new();
+        w.bytes(b"CCPU");
+        w.u32(1);
+        w.u64(generation);
+        w.u128(self.next_oid);
+        w.u64(self.next_brand);
+        w.u64(self.journal_seq);
+        w.u128(self.root.raw());
+        w.u32(self.objects.len() as u32);
+        for (oid, object) in &self.objects {
+            w.u128(oid.raw());
+            write_object(&mut w, object);
+        }
+        let mut body = w.finish();
+        let sum = ser::crc32(&body);
+        body.extend_from_slice(&sum.to_le_bytes());
+        Ok(body)
+    }
+
+    fn decode_image(image: &[u8]) -> Result<Self> {
+        if image.len() < 4 {
+            return Err(Error::CheckpointCorrupt("truncated"));
+        }
+        let (body, sum_bytes) = image.split_at(image.len() - 4);
+        let sum = u32::from_le_bytes(sum_bytes.try_into().expect("4 bytes"));
+        if ser::crc32(body) != sum {
+            return Err(Error::CheckpointCorrupt("checksum mismatch"));
+        }
+        let mut r = Reader::new(body);
+        let mut magic = [0; 4];
+        magic.copy_from_slice(&r.bytes(4)?);
+        if &magic != b"CCPU" {
+            return Err(Error::CheckpointCorrupt("bad magic"));
+        }
+        let version = r.u32()?;
+        if version != 1 {
+            return Err(Error::CheckpointCorrupt("bad version"));
+        }
+        let generation = r.u64()?;
+        let next_oid = r.u128()?;
+        let next_brand = r.u64()?;
+        let journal_seq = r.u64()?;
+        let root = Oid(r.u128()?);
+        let count = r.u32()? as usize;
+        let mut objects = BTreeMap::new();
+        for _ in 0..count {
+            let oid = Oid(r.u128()?);
+            let object = read_object(&mut r)?;
+            objects.insert(oid, object);
+        }
+        r.finish()?;
+        Ok(Self {
+            objects,
+            next_oid,
+            next_brand,
+            committed_generation: generation,
+            journal_seq,
+            root,
+            programs: BTreeMap::new(),
+        })
+    }
+}
+
+fn idx(slot: usize) -> Result<usize> {
+    if slot < SLOT_COUNT {
+        Ok(slot)
+    } else {
+        Err(Error::Bounds)
+    }
+}
+
+fn meter_key(oid: Oid) -> Key {
+    Key {
+        oid,
+        alloc: 1,
+        kind: KeyKind::Meter,
+        sensory: false,
+    }
+}
+
+fn journal_key(oid: Oid) -> Key {
+    Key {
+        oid,
+        alloc: 1,
+        kind: KeyKind::Journal,
+        sensory: false,
+    }
+}
+
+fn forwarder_key(oid: Oid) -> Key {
+    Key {
+        oid,
+        alloc: 1,
+        kind: KeyKind::Forwarder,
+        sensory: false,
+    }
+}
+
+fn sealer_key(oid: Oid) -> Key {
+    Key {
+        oid,
+        alloc: 1,
+        kind: KeyKind::Sealer,
+        sensory: false,
+    }
+}
+
+fn unsealer_key(oid: Oid) -> Key {
+    Key {
+        oid,
+        alloc: 1,
+        kind: KeyKind::Unsealer,
+        sensory: false,
+    }
+}
+
+fn seal_key(oid: Oid) -> Key {
+    Key {
+        oid,
+        alloc: 1,
+        kind: KeyKind::Seal,
+        sensory: false,
+    }
+}
+
+fn encode_log(seq: u64, journal: Oid, kind: u8, token: u64, payload: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u64(seq);
+    w.u128(journal.raw());
+    w.u8(kind);
+    w.u64(token);
+    w.u32(payload.len() as u32);
+    w.bytes(payload);
+    w.finish()
+}
+
+fn decode_entry(kind: u8, seq: u64, token: u64, payload: &[u8]) -> Result<JournalEntry> {
+    match kind {
+        1 => Ok(JournalEntry::Note {
+            seq,
+            payload: payload.to_vec(),
+        }),
+        2 => Ok(JournalEntry::Intent {
+            seq,
+            token,
+            payload: payload.to_vec(),
+        }),
+        3 => Ok(JournalEntry::IntentDone { seq, token }),
+        _ => Err(Error::CheckpointCorrupt("bad journal kind")),
+    }
+}
+
+fn decode_log(bytes: &[u8]) -> Result<(u64, Oid, JournalEntry)> {
+    let mut r = Reader::new(bytes);
+    let seq = r.u64()?;
+    let journal = Oid(r.u128()?);
+    let kind = r.u8()?;
+    let token = r.u64()?;
+    let len = r.u32()? as usize;
+    let payload = r.bytes(len)?;
+    r.finish()?;
+    Ok((seq, journal, decode_entry(kind, seq, token, &payload)?))
+}
+
+fn write_object(w: &mut Writer, object: &Object) {
+    let header = object.header();
+    let tag = match object {
+        Object::Page(_) => 1,
+        Object::Node(_) => 2,
+        Object::Process(_) => 3,
+        Object::SpaceBank(_) => 4,
+        Object::Meter(_) => 5,
+        Object::Forwarder(_) => 6,
+        Object::Sealer(_) => 7,
+        Object::Unsealer(_) => 8,
+        Object::Seal(_) => 9,
+        Object::Journal(_) => 10,
+        Object::Tombstone { .. } => 11,
+    };
+    w.u8(tag);
+    w.u64(header.alloc);
+    match header.bank {
+        Some(bank) => {
+            w.u8(1);
+            w.u128(bank.raw());
+        }
+        None => w.u8(0),
+    }
+    w.u64(header.cost);
+    match object {
+        Object::Page(page) => w.bytes(&page.data),
+        Object::Node(node) => {
+            for slot in &node.slots {
+                write_key(w, *slot);
+            }
+        }
+        Object::Process(proc) => {
+            w.u128(proc.slots.raw());
+            w.u32(proc.program);
+            match proc.meter {
+                Some(meter) => {
+                    w.u8(1);
+                    w.u128(meter.raw());
+                }
+                None => w.u8(0),
+            }
+            w.u64(proc.next_resume);
+            match &proc.call {
+                None => w.u8(0),
+                Some(call) => {
+                    w.u8(1);
+                    w.u64(call.nonce);
+                    w.u8(u8::from(call.consumed));
+                    match &call.reply {
+                        None => w.u8(0),
+                        Some(reply) => {
+                            w.u8(1);
+                            w.u32(reply.len() as u32);
+                            w.bytes(reply);
+                        }
+                    }
+                }
+            }
+        }
+        Object::SpaceBank(bank) => {
+            w.u64(bank.remaining);
+            match bank.parent {
+                Some(parent) => {
+                    w.u8(1);
+                    w.u128(parent.raw());
+                }
+                None => w.u8(0),
+            }
+            w.u32(bank.allocated.len() as u32);
+            for child in &bank.allocated {
+                w.u128(child.raw());
+            }
+        }
+        Object::Meter(meter) => w.u64(meter.remaining),
+        Object::Forwarder(fwd) => {
+            w.u8(u8::from(fwd.enabled));
+            write_key(w, fwd.target);
+        }
+        Object::Sealer(obj) | Object::Unsealer(obj) => w.u64(obj.brand),
+        Object::Seal(seal) => {
+            w.u64(seal.brand);
+            write_key(w, Some(seal.inner));
+        }
+        Object::Journal(journal) => {
+            w.u32(journal.entries.len() as u32);
+            for entry in &journal.entries {
+                match entry {
+                    JournalEntry::Note { seq, payload } => {
+                        w.u8(1);
+                        w.u64(*seq);
+                        w.u64(0);
+                        w.u32(payload.len() as u32);
+                        w.bytes(payload);
+                    }
+                    JournalEntry::Intent {
+                        seq,
+                        token,
+                        payload,
+                    } => {
+                        w.u8(2);
+                        w.u64(*seq);
+                        w.u64(*token);
+                        w.u32(payload.len() as u32);
+                        w.bytes(payload);
+                    }
+                    JournalEntry::IntentDone { seq, token } => {
+                        w.u8(3);
+                        w.u64(*seq);
+                        w.u64(*token);
+                        w.u32(0);
+                    }
+                }
+            }
+        }
+        Object::Tombstone { .. } => {}
+    }
+}
+
+fn read_header(r: &mut Reader<'_>) -> Result<Header> {
+    let alloc = r.u64()?;
+    let bank = if r.u8()? == 1 {
+        Some(Oid(r.u128()?))
+    } else {
+        None
+    };
+    let cost = r.u64()?;
+    Ok(Header { alloc, bank, cost })
+}
+
+fn read_object(r: &mut Reader<'_>) -> Result<Object> {
+    let tag = r.u8()?;
+    let header = read_header(r)?;
+    match tag {
+        1 => Ok(Object::Page(Page {
+            header,
+            data: r.bytes(PAGE_SIZE)?,
+        })),
+        2 => {
+            let mut slots = [None; SLOT_COUNT];
+            for slot in &mut slots {
+                *slot = read_key(r)?;
+            }
+            Ok(Object::Node(Box::new(Node { header, slots })))
+        }
+        3 => {
+            let slots = Oid(r.u128()?);
+            let program = r.u32()?;
+            let meter = if r.u8()? == 1 {
+                Some(Oid(r.u128()?))
+            } else {
+                None
+            };
+            let next_resume = r.u64()?;
+            let call = if r.u8()? == 1 {
+                let nonce = r.u64()?;
+                let consumed = r.u8()? == 1;
+                let reply = if r.u8()? == 1 {
+                    let len = r.u32()? as usize;
+                    Some(r.bytes(len)?)
+                } else {
+                    None
+                };
+                Some(CallFrame {
+                    nonce,
+                    consumed,
+                    reply,
+                })
+            } else {
+                None
+            };
+            Ok(Object::Process(Process {
+                header,
+                slots,
+                program,
+                meter,
+                next_resume,
+                call,
+            }))
+        }
+        4 => {
+            let remaining = r.u64()?;
+            let parent = if r.u8()? == 1 {
+                Some(Oid(r.u128()?))
+            } else {
+                None
+            };
+            let count = r.u32()? as usize;
+            let mut allocated = Vec::with_capacity(count);
+            for _ in 0..count {
+                allocated.push(Oid(r.u128()?));
+            }
+            Ok(Object::SpaceBank(SpaceBank {
+                header,
+                remaining,
+                parent,
+                allocated,
+            }))
+        }
+        5 => Ok(Object::Meter(Meter {
+            header,
+            remaining: r.u64()?,
+        })),
+        6 => {
+            let enabled = r.u8()? == 1;
+            let target = read_key(r)?;
+            Ok(Object::Forwarder(Forwarder {
+                header,
+                enabled,
+                target,
+            }))
+        }
+        7 => Ok(Object::Sealer(BrandObject {
+            header,
+            brand: r.u64()?,
+        })),
+        8 => Ok(Object::Unsealer(BrandObject {
+            header,
+            brand: r.u64()?,
+        })),
+        9 => {
+            let brand = r.u64()?;
+            let inner = read_key(r)?.ok_or(Error::CheckpointCorrupt("seal missing inner"))?;
+            Ok(Object::Seal(Seal {
+                header,
+                brand,
+                inner,
+            }))
+        }
+        10 => {
+            let count = r.u32()? as usize;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let kind = r.u8()?;
+                let seq = r.u64()?;
+                let token = r.u64()?;
+                let len = r.u32()? as usize;
+                let payload = r.bytes(len)?;
+                entries.push(decode_entry(kind, seq, token, &payload)?);
+            }
+            Ok(Object::Journal(Journal { header, entries }))
+        }
+        11 => Ok(Object::Tombstone {
+            alloc: header.alloc,
+        }),
+        _ => Err(Error::CheckpointCorrupt("bad object tag")),
+    }
+}
+
+fn write_key(w: &mut Writer, key: Option<Key>) {
+    let Some(key) = key else {
+        w.u8(0);
+        return;
+    };
+    w.u8(1);
+    w.u128(key.oid.raw());
+    w.u64(key.alloc);
+    w.u8(u8::from(key.sensory));
+    match key.kind {
+        KeyKind::Page(rights) => {
+            w.u8(1);
+            w.u8(rights_byte(rights));
+        }
+        KeyKind::Node(rights) => {
+            w.u8(2);
+            w.u8(rights_byte(rights));
+        }
+        KeyKind::Start { badge } => {
+            w.u8(3);
+            w.u64(badge);
+        }
+        KeyKind::Resume { nonce } => {
+            w.u8(4);
+            w.u64(nonce);
+        }
+        KeyKind::Forwarder => w.u8(5),
+        KeyKind::SpaceBank => w.u8(6),
+        KeyKind::Meter => w.u8(7),
+        KeyKind::Sealer => w.u8(8),
+        KeyKind::Unsealer => w.u8(9),
+        KeyKind::Seal => w.u8(10),
+        KeyKind::Journal => w.u8(11),
+    }
+}
+
+fn read_key(r: &mut Reader<'_>) -> Result<Option<Key>> {
+    if r.u8()? == 0 {
+        return Ok(None);
+    }
+    let oid = Oid(r.u128()?);
+    let alloc = r.u64()?;
+    let sensory = r.u8()? == 1;
+    let kind = match r.u8()? {
+        1 => KeyKind::Page(rights_from(r.u8()?)?),
+        2 => KeyKind::Node(rights_from(r.u8()?)?),
+        3 => KeyKind::Start { badge: r.u64()? },
+        4 => KeyKind::Resume { nonce: r.u64()? },
+        5 => KeyKind::Forwarder,
+        6 => KeyKind::SpaceBank,
+        7 => KeyKind::Meter,
+        8 => KeyKind::Sealer,
+        9 => KeyKind::Unsealer,
+        10 => KeyKind::Seal,
+        11 => KeyKind::Journal,
+        _ => return Err(Error::CheckpointCorrupt("bad key kind")),
+    };
+    Ok(Some(Key {
+        oid,
+        alloc,
+        kind,
+        sensory,
+    }))
+}
+
+fn rights_byte(rights: DataRights) -> u8 {
+    match rights {
+        DataRights::ReadWrite => 0,
+        DataRights::ReadOnly => 1,
+        DataRights::Sense => 2,
+    }
+}
+
+fn rights_from(byte: u8) -> Result<DataRights> {
+    match byte {
+        0 => Ok(DataRights::ReadWrite),
+        1 => Ok(DataRights::ReadOnly),
+        2 => Ok(DataRights::Sense),
+        _ => Err(Error::CheckpointCorrupt("bad rights")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply_twice(kernel: &mut Kernel, me: Oid, message: &[u8]) -> Result<()> {
+        let key = kernel.slot_key(me, 0)?;
+        kernel.set_slot(me, 1, Some(key))?;
+        kernel.reply(me, 0, message)?;
+        kernel.reply(me, 1, message)
+    }
+
+    #[test]
+    fn snapshot_roundtrip_keeps_page_bytes_and_oids() {
+        let mut kernel = Kernel::boot(1_000_000);
+        let root = kernel.root();
+        kernel.create_page(root, 0, 1).unwrap();
+        kernel.write_page(root, 1, 0, b"abc").unwrap();
+        let next = kernel.next_oid;
+        let image = kernel.encode_image(4).unwrap();
+        let restored = Kernel::decode_image(&image).unwrap();
+        assert_eq!(
+            restored.read_page(restored.root(), 1, 0, 3).unwrap(),
+            b"abc"
+        );
+        assert_eq!(restored.committed_generation(), 4);
+        assert_eq!(restored.next_oid, next);
+    }
+
+    #[test]
+    fn resume_copy_cannot_reply_twice() {
+        let mut kernel = Kernel::boot(1_000_000);
+        let root = kernel.root();
+        kernel.register_program(7, reply_twice);
+        kernel
+            .create_process(
+                root,
+                0,
+                NewProcess {
+                    program: 7,
+                    badge: 1,
+                    meter_slot: None,
+                    start_slot: 1,
+                    slots_slot: 2,
+                },
+            )
+            .unwrap();
+        let err = kernel.call(root, 1, b"x", &[]).unwrap_err();
+        assert_eq!(err, Error::ResumeConsumed);
+    }
+
+    fn checkpoint_while_running(kernel: &mut Kernel, _me: Oid, _message: &[u8]) -> Result<()> {
+        kernel.ensure_quiescent()
+    }
+
+    #[test]
+    fn checkpoint_is_refused_mid_call() {
+        let mut kernel = Kernel::boot(1_000_000);
+        let root = kernel.root();
+        kernel.register_program(3, checkpoint_while_running);
+        kernel
+            .create_process(
+                root,
+                0,
+                NewProcess {
+                    program: 3,
+                    badge: 1,
+                    meter_slot: None,
+                    start_slot: 1,
+                    slots_slot: 2,
+                },
+            )
+            .unwrap();
+        let err = kernel.call(root, 1, b"", &[]).unwrap_err();
+        assert_eq!(err, Error::Busy);
+    }
+}

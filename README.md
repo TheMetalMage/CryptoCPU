@@ -3,7 +3,7 @@
 **A design for a secure, persistent operating environment: a modern hybrid of KeyKOS and IBM i (OS/400).**
 
 Author: TheMetalMage
-Status: **design draft. Nothing described below is implemented yet.** See [Status](#status-and-honesty-note) and the [Roadmap](#8-roadmap).
+Status: **design draft. A Phase 0 user-space prototype has started.** See [Status](#status-and-honesty-note) and the [Roadmap](#8-roadmap).
 
 ---
 
@@ -23,9 +23,11 @@ Status: **design draft. Nothing described below is implemented yet.** See [Statu
 
 ## Status and honesty note
 
-This repository began in 2016 as a stub with the description "A secure operating environment for local and distributed systems." The code currently in the tree is a small early C stub and is **not** an implementation of this design. It will be moved to a `legacy/` directory or removed before Phase 0 begins.
+This repository began in 2016 as a stub with the description "A secure operating environment for local and distributed systems." That C stub is in `legacy/` and is not an implementation of this design.
 
-This document is a design proposal. It contains no benchmarks, no measurements, and no claims of results, because there are none. Statements about other systems are cited in [References](#references). Statements about CryptoCPU are proposals, and the words "will" and "should" mean *intended*, not *done*.
+Phase 0 has a user-space prototype in the `cryptocpu` crate. Run it with `cargo test` and `cargo run -p cryptocpu-host`. It is a single-threaded Rust library in the host process, not a kernel. The prototype does implement OID-addressed pages and nodes, key slots, weaken-only copy, sense-key downgrade, forwarder revocation, sealer/unsealer pairs, space-bank reclamation, one-shot resume keys, generation checkpoints with an atomic commit, a durable journal with intent records, and a key-graph walk. It does not implement per-page copy-on-write, a machine-independent instruction set, Wasm, device gateways, or hardware isolation. The `actor` argument is the simulated current domain; the host is trusted not to impersonate one. Guest programs are host-registered Rust functions. A program id survives checkpoint; the function is registered again after recovery. Tests exercise invariants 1–5, a crash before the commit rename, and a torn journal tail. They are not property-based, they do not inject a fault at every byte write, and they are not a proof.
+
+The rest of this document is still a design proposal. It contains no benchmarks and no measurements. Statements about other systems are cited in [References](#references). Statements about CryptoCPU beyond the prototype above are proposals, and the words "will" and "should" mean *intended*, not *done*.
 
 ---
 
@@ -330,6 +332,8 @@ Phases have exit criteria, not dates.
 
 A library and a small host binary, with no `unsafe` in the capability and object-store core (any `unsafe` isolated and reviewed in a separate crate).
 
+The first slice is the `cryptocpu` crate and the `cryptocpu-host` demo. The exit criteria below are not met yet.
+
 - Object store: OID-addressed pages and nodes on a log-structured file, with generations.
 - Capability table: key slots, the key kinds in §3.2, and the invariants in §3.3 as the checked API.
 - Invocation: call/return/send with resume keys, executed by a scheduler inside the host process.
@@ -437,4 +441,4 @@ This is a design draft by a single author. Critiques of the object model, the in
 
 ---
 
-*Author: TheMetalMage. Design draft. No implementation, benchmark, or verification result is claimed anywhere in this document.*
+*Author: TheMetalMage. Design draft, plus a Phase 0 user-space prototype. No benchmark or verification result is claimed.*
