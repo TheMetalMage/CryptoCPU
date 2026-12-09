@@ -4079,7 +4079,7 @@ fn zero_filled_journal_tail_is_reported() {
     let bytes = fs::read(&path).unwrap();
     for n in 1..=64 {
         let mut padded = bytes.clone();
-        padded.extend(std::iter::repeat(0).take(n));
+        padded.extend(std::iter::repeat_n(0, n));
         fs::write(&path, &padded).unwrap();
         let (restored, report) = Kernel::recover_with_report(&store).unwrap();
         assert_eq!(
