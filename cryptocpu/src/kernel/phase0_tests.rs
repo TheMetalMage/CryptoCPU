@@ -1753,24 +1753,21 @@ impl Model {
     }
 
     fn clear_model_inbox(&mut self, callee: u128, delivered: &[MKey]) {
-        let (slots, start, len) = match self.objects.get(&callee) {
+        let (slots, start) = match self.objects.get(&callee) {
             Some(Obj {
-                body:
-                    Body::Process {
-                        slots,
-                        recv_start,
-                        recv_len,
-                        ..
-                    },
+                body: Body::Process {
+                    slots, recv_start, ..
+                },
                 ..
-            }) => (*slots, usize::from(*recv_start), usize::from(*recv_len)),
+            }) => (*slots, usize::from(*recv_start)),
             _ => return,
         };
-        for index in start..start + len {
+        for (offset, expected) in delivered.iter().enumerate() {
+            let index = start + offset;
             let Ok(Some(key)) = self.node_get(slots, index) else {
                 continue;
             };
-            if delivered.contains(&key) {
+            if key == *expected {
                 let _ = self.set_slot_oid(callee, index, None);
             }
         }
@@ -2809,6 +2806,39 @@ fn inbox_drops_a_key_the_service_does_not_move() {
     kernel.send(root, 1, b"b", &[4]).unwrap();
     assert!(kernel.describe_slot(service, 1).unwrap().is_none());
     assert_eq!(kernel.read_page(root, 4, 0, 5).unwrap(), b"b-key");
+}
+
+#[test]
+fn inbox_clear_leaves_an_identical_key_in_a_later_slot() {
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, echo_reply);
+    let recv_start = 4u8;
+    let service = kernel
+        .create_process(
+            root,
+            0,
+            with_range(proc_spec(1, 1, None, 1, 2), recv_start, 2),
+        )
+        .unwrap();
+    let page = kernel.create_page(root, 0, 3).unwrap();
+    kernel.write_page(root, 3, 0, b"same-key").unwrap();
+    let kept_slot = usize::from(recv_start) + 1;
+    kernel.store_key(root, 2, kept_slot, 3).unwrap();
+    assert_eq!(kernel.call(root, 1, b"x", &[3]).unwrap(), b"x");
+    assert!(kernel
+        .describe_slot(service, usize::from(recv_start))
+        .unwrap()
+        .is_none());
+    let kept = kernel
+        .describe_slot(service, kept_slot)
+        .unwrap()
+        .expect("service still holds P");
+    assert_eq!(kept.target, page);
+    assert_eq!(
+        kernel.read_page(service, kept_slot, 0, 8).unwrap(),
+        b"same-key"
+    );
 }
 
 #[test]
