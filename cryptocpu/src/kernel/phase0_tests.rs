@@ -4267,6 +4267,42 @@ fn retention_keeps_n_images_and_the_committed_generation() {
 }
 
 #[test]
+fn retention_failure_does_not_fail_the_checkpoint() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("retain-warn");
+    kernel.create_journal(root, 0, 2).unwrap();
+    store.inject_fault(FaultPoint::RetentionFails);
+    let generation = kernel.checkpoint(&mut store).unwrap();
+    assert_eq!(kernel.committed_generation(), generation);
+    let warning = store.take_retention_warning().expect("retention warning");
+    assert!(warning.contains("injected"), "{warning}");
+    assert!(store.take_retention_warning().is_none());
+    kernel.journal_note(root, 2, b"kept", &mut store).unwrap();
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(report.generation, generation);
+    assert_eq!(
+        restored.journal_notes(root, 2).unwrap(),
+        vec![b"kept".to_vec()]
+    );
+    let _ = tmp;
+}
+
+#[test]
+fn directory_sync_failure_after_commit_rename_uses_a_new_generation() {
+    let (_tmp, mut store, mut kernel, root) = checkpoint_pair("sync-fail");
+    mark(&mut kernel, root, b"v2");
+    let attempted = kernel.next_generation();
+    store.inject_fault(FaultPoint::AfterCommitRename);
+    assert_eq!(
+        kernel.checkpoint(&mut store).unwrap_err(),
+        Error::FaultInjected
+    );
+    assert_eq!(kernel.committed_generation(), 1);
+    let next = kernel.checkpoint(&mut store).unwrap();
+    assert!(next > attempted, "attempted {attempted}, next {next}");
+    assert_eq!(kernel.committed_generation(), next);
+}
+
+#[test]
 fn no_valid_image_names_each_rejected_file() {
     let (tmp, mut store, mut kernel, root) = checkpoint_pair("none-valid");
     mark(&mut kernel, root, b"v2");
