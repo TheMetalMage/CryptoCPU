@@ -140,7 +140,7 @@ impl Store {
         }
 
         let mut generations = self.generation_files()?;
-        generations.sort_by(|a, b| b.0.cmp(&a.0));
+        generations.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         for (generation, path) in generations {
             if preferred == Some(generation) {
                 continue;
@@ -253,7 +253,7 @@ impl Store {
     /// Called only after `COMMIT` and its directory sync have succeeded.
     fn retain(&self, committed: u64) -> Result<()> {
         let mut files = self.generation_files()?;
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         let mut keep = std::collections::BTreeSet::new();
         for (generation, _) in files.iter().take(RETAINED_GENERATIONS) {
             keep.insert(*generation);
