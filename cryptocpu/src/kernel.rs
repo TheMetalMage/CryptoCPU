@@ -994,7 +994,7 @@ impl Kernel {
             let Ok(Some(key)) = self.node_slot(slots, index) else {
                 continue;
             };
-            if delivered.iter().any(|item| *item == key) {
+            if delivered.contains(&key) {
                 let _ = self.set_slot(callee, index, None);
             }
         }

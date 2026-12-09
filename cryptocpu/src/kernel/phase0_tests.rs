@@ -1738,10 +1738,7 @@ impl Model {
         if program > 1 {
             if wants_reply {
                 self.end_call(actor);
-                if let Some(resume) = resume {
-                    let _ = self.set_slot_oid(key.oid, 0, None);
-                    let _ = resume;
-                }
+                let _ = self.set_slot_oid(key.oid, 0, None);
             }
             self.clear_model_inbox(key.oid, &passed);
             return Err(());
@@ -1773,7 +1770,7 @@ impl Model {
             let Ok(Some(key)) = self.node_get(slots, index) else {
                 continue;
             };
-            if delivered.iter().any(|item| *item == key) {
+            if delivered.contains(&key) {
                 let _ = self.set_slot_oid(callee, index, None);
             }
         }
