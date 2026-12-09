@@ -41,8 +41,8 @@ mod ser;
 mod store;
 
 pub use error::{Error, Result};
-pub use kernel::{Kernel, NewProcess, Program};
+pub use kernel::{DroppedBytes, Kernel, NewProcess, OrphanRecord, Program, RecoveryReport};
 pub use key::{DataRights, KeyLabel, SlotView, Weaken};
 pub use oid::Oid;
 pub use scenario::run as run_demo;
-pub use store::{FaultPoint, Store};
+pub use store::{FaultPoint, RejectedFile, Store, RETAINED_GENERATIONS};

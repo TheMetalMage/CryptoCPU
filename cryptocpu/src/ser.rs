@@ -105,7 +105,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Length-prefixed frame with a CRC. A short or bad tail is a torn write, not a hard error.
+/// Length-prefixed frame with a CRC.
 pub(crate) fn frame(payload: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(4 + payload.len());
     body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -115,34 +115,53 @@ pub(crate) fn frame(payload: &[u8]) -> Vec<u8> {
     body
 }
 
-pub(crate) fn decode_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+/// A journal scan. `dropped` is set only when a bad frame is followed by a
+/// later valid frame. A short or bad final frame leaves `dropped` empty.
+pub(crate) struct JournalScan {
+    pub frames: Vec<(usize, Vec<u8>)>,
+    pub dropped: Option<(usize, usize)>,
+}
+
+pub(crate) fn scan_journal(bytes: &[u8]) -> JournalScan {
+    let mut frames = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
-        if bytes.len() - at < 8 {
-            break;
+        if let Some((next, payload)) = valid_frame(bytes, at) {
+            frames.push((at, payload));
+            at = next;
+            continue;
         }
-        let len = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")) as usize;
-        let body_end = match at.checked_add(4 + len) {
-            Some(end) => end,
-            None => break,
-        };
-        let frame_end = match body_end.checked_add(4) {
-            Some(end) => end,
-            None => break,
-        };
-        if frame_end > bytes.len() {
-            break;
+        let later = (at + 1..bytes.len()).any(|pos| valid_frame(bytes, pos).is_some());
+        if later {
+            return JournalScan {
+                frames,
+                dropped: Some((at, bytes.len())),
+            };
         }
-        let body = &bytes[at..body_end];
-        let sum = u32::from_le_bytes(bytes[body_end..frame_end].try_into().expect("4 bytes"));
-        if crc32(body) != sum {
-            break;
-        }
-        out.push(body[4..].to_vec());
-        at = frame_end;
+        break;
     }
-    out
+    JournalScan {
+        frames,
+        dropped: None,
+    }
+}
+
+fn valid_frame(bytes: &[u8], at: usize) -> Option<(usize, Vec<u8>)> {
+    if bytes.len().saturating_sub(at) < 8 {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")) as usize;
+    let body_end = at.checked_add(4 + len)?;
+    let frame_end = body_end.checked_add(4)?;
+    if frame_end > bytes.len() {
+        return None;
+    }
+    let body = &bytes[at..body_end];
+    let sum = u32::from_le_bytes(bytes[body_end..frame_end].try_into().expect("4 bytes"));
+    if crc32(body) != sum {
+        return None;
+    }
+    Some((frame_end, body[4..].to_vec()))
 }
 
 #[cfg(test)]
@@ -159,7 +178,9 @@ mod tests {
         let good = frame(b"keep");
         let mut bytes = good.clone();
         bytes.extend_from_slice(&[1, 2, 3]);
-        let frames = decode_frames(&bytes);
-        assert_eq!(frames, vec![b"keep".to_vec()]);
+        let scan = scan_journal(&bytes);
+        assert!(scan.dropped.is_none());
+        assert_eq!(scan.frames.len(), 1);
+        assert_eq!(scan.frames[0].1, b"keep");
     }
 }

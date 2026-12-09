@@ -126,18 +126,18 @@ Status legend: **Mitigated** = code enforces it and an existing test shows it on
 
 ### 6.4 Persistence: checkpoints (`store.rs`, image codec) and journal
 
-Write boundaries in `Store::commit_image`: (1) write `gen-N.partial`, (2) fsync file, (3) rename to `gen-N.bin`, (4) fsync dir, (5) write `COMMIT.partial`, (6) fsync file, (7) rename to `COMMIT`, (8) fsync dir. Journal append: write, fsync file, fsync dir. `FaultPoint` currently has only `BeforeSnapshotRename` and `BeforeCommitRename`. **Assumption A2:** rename within one directory is atomic and a directory fsync makes the rename durable on the target filesystem.
+Write boundaries in `Store::commit_image`: (1) write `gen-N.partial`, (2) fsync file, (3) rename to `gen-N.bin`, (4) fsync dir, (5) write `COMMIT.partial`, (6) fsync file, (7) rename to `COMMIT`, (8) fsync dir. Journal append: write, fsync file, fsync dir. `FaultPoint` covers `BeforeSnapshotRename`, `TruncateGeneration` (the generation file is left short of its full length), `BeforeCommitRename`, and `AfterCommitRename` (the commit record is renamed and the directory is not yet synced). **Assumption A2:** rename within one directory is atomic and a directory fsync makes the rename durable on the target filesystem.
 
 | ID | Threat | Mitigation / status |
 |---|---|---|
 | T16 | Crash before commit rename | Old `COMMIT` still names old generation. Existing test `crash_before_commit_rename_keeps_the_previous_generation`. **Mitigated** for that boundary only. |
 | T17 | Torn `gen-N.partial`, torn `COMMIT.partial`, torn journal tail | Journal frames carry length + CRC-32; `decode_frames` stops at the first bad/short frame. Image has trailing CRC-32. **Partial:** no test injects a torn snapshot or torn commit. |
-| T18 | **Newest committed image corrupt → recovery fails instead of falling back** | `read_committed` reads only the generation named by `COMMIT`; it does not try the previous generation. Old `gen-N.bin` files are kept but unused. No retained-checkpoint rollback (§4.5) exists. **Known Phase 0 limit (§11)** against §4.4 ("find the newest checkpoint header with a valid checksum"). Ignored test `c3_corrupt_newest_image_has_no_fallback`. |
-| T19 | **Journal object created after the last checkpoint** | Probe: checkpoint, create journal, append note, recover → the note is silently dropped, because `replay_record` skips records whose journal object is missing from the image, and the journal object itself was never checkpointed. Same for any object created after the checkpoint. **Known Phase 0 limit (§11):** must-commit records are not applied unless the owning object is in a committed checkpoint. Ignored test `c10_journal_created_after_checkpoint_drops_records`. |
-| T20 | **Corruption in the middle of the journal drops later valid records** | Probe: flip one byte in the first journal frame → recovery succeeded with 0 notes (later records discarded). Safe for a torn tail; for mid-log corruption it silently loses committed records. **Known Phase 0 limit (§11):** this is reported as a successful recovery with a truncated log, not as an error. Ignored test `c9_mid_journal_corruption_drops_later_records`. |
+| T18 | **Newest committed image corrupt → recovery fails instead of falling back** | **Fixed.** `read_committed` tries the generation named by `COMMIT`, then every `gen-N.bin` in descending N. The first image whose header, CRC, and decode all succeed is used. `RecoveryReport` names that generation and every newer file that was refused. If none succeed, `NoRecoverableCheckpoint` names each file and why. A successful commit keeps the newest 3 images and does not delete the generation `COMMIT` names; a failed commit deletes nothing. Generation numbers come from `next_generation`, which advances before the attempt, so a retry does not rewrite the file `COMMIT` already names. Voluntary rollback to a still-valid older generation is not implemented. Tests: `c3_corrupt_newest_image_has_no_fallback`, `truncated_newest_image_falls_back_to_a_complete_generation`, `corrupt_commit_still_finds_the_newest_valid_image`, `failed_commit_does_not_reuse_a_generation`, `retention_keeps_n_images_and_the_committed_generation`, `recovery_after_a_random_write_boundary_names_the_generation`. |
+| T19 | **Journal object created after the last checkpoint** | **Fixed.** `journal_note`, `journal_intent`, and `journal_complete` return `NotYetDurable` until that journal object is in a committed checkpoint: create it, checkpoint, then append. Nothing is written on that error. A record that is already in an older log, and whose object is absent from the image recovery chose, is listed in `RecoveryReport.orphan_records` and is not applied. Test: `c10_journal_created_after_checkpoint_drops_records`. |
+| T20 | **Corruption in the middle of the journal drops later valid records** | **Fixed.** A torn tail (a short or bad final frame, with no later valid frame) is a normal recovery. A bad frame followed by any later valid frame makes `recover` return `JournalCorrupt { offset }`. `recover_lossy` keeps the valid prefix and sets `dropped_journal` to that byte range, so a lossy recovery is not reported as a clean one. Test: `c9_mid_journal_corruption_drops_later_records`. |
 | T21 | Checkpoint during a call | `ensure_quiescent` refuses if any process has an open call (`Busy`). **Mitigated** (unit test). |
-| T22 | Malicious edit of store files | CRC-32 is recomputable by an attacker; a forged image with valid CRC loads, and could contain forged keys. Host/storage is trusted in Phase 0. **Out of scope**, must be stated. |
-| T23 | Checkpoint refused leaves stale `.partial` files | Probe: after injected faults, `gen-2.partial` / `COMMIT.partial` remained; the next successful checkpoint reused the names and recovery was correct. Housekeeping only. |
+| T22 | Malicious edit of store files | CRC-32 is recomputable by an attacker; a forged image with a valid CRC loads, and could contain forged keys. Checksums detect accidental corruption. They are not tamper evidence. Host/storage is trusted in Phase 0. **Out of scope**, must be stated. |
+| T23 | Checkpoint refused leaves stale `.partial` files | A successful commit deletes stray `*.partial` files. A failed commit does not. `BeforeCommitRename` still leaves `COMMIT.partial` and the published generation file until a later successful commit. |
 
 ### 6.5 Audit (`reachable_from`, `holders_of`)
 
@@ -154,11 +154,8 @@ Write boundaries in `Store::commit_image`: (1) write `gen-N.partial`, (2) fsync 
 2. **T8** Badge is not delivered to the callee.
 3. **T11** Revocation and destruction are lost if recovery uses an earlier checkpoint (not journaled).
 4. **T13** Failed create with an invalid destination slot leaks bank quota.
-5. **T18** Corrupt newest committed image fails recovery; no fallback to the previous generation.
-6. **T19** Journal records for journal objects created after the last checkpoint are dropped.
-7. **T20** Mid-log journal corruption silently discards later valid records.
 
-T5, T8, and T13 are fixed in code (regression tests in §11). T11, T18, T19, and T20 are accepted Phase 0 limits (§11). Each accepted limit has an ignored test that demonstrates the current behavior.
+T5, T8, T13, T18, T19, and T20 are fixed in code (regression tests in §11). T11 is the accepted Phase 0 limit (§11). CRC-32 (T22) detects accidental corruption and is not tamper evidence.
 
 ---
 
@@ -187,8 +184,8 @@ Details and sizing are in `PHASE0_TEST_PLAN.md`.
 | I5 Stale keys | P5 after destroy, all keys minted before fail on every op; OIDs never reused | C5 destroyed stays destroyed after recovery | `destroyed_keys_go_stale_and_oids_are_not_reused` |
 | I6 Revocation | P6 disable/destroy forwarder ⇒ every copy fails on every op path; bank destroy ⇒ children stale | C6 **revocation then crash (expected to fail today, T11)** | `forwarder_disable_...`, `space_bank_destruction_reclaims_allocations` |
 | I7 Accounting | P7 quota never negative/exceeded; allocate+destroy returns quota; failed ops don't leak (T13) | C7 quotas identical after recovery | `tiny_bank_cannot_allocate_a_page`, `meter_bounds_the_calling_domain` |
-| I8 Crash consistency | P8 encode/decode roundtrip; random byte corruption of image ⇒ error, never panic | C1 every write boundary; C2 torn files at random offsets; C3 corrupt newest image (T18) | `crash_before_commit_rename_...`, `snapshot_roundtrip_...` |
-| I9 Journal replay | P9 random note/intent/done sequences: `open_intents` correct; replay once | C8 torn tail at every offset; C9 mid-log corruption (T20); C10 journal created after checkpoint (T19) | `torn_journal_tail_does_not_drop_the_previous_record` |
+| I8 Crash consistency | P8 encode/decode roundtrip; random byte corruption of image ⇒ error, never panic | C1 every write boundary; C2 torn files at random offsets; C3 corrupt newest image falls back (T18) | `crash_before_commit_rename_...`, `snapshot_roundtrip_...` |
+| I9 Journal replay | P9 random note/intent/done sequences: `open_intents` correct; replay once | C8 torn tail at every offset; C9 mid-log corruption is `JournalCorrupt` (T20); C10 a journal must be checkpointed before use (T19) | `torn_journal_tail_does_not_drop_the_previous_record` |
 | I10 Resume one-shot | P10 random call/reply/move sequences: at most one successful reply per call | C11 recovery with no open call (checkpoint refused mid-call) | `resume_copy_cannot_reply_twice` |
 
 ---
@@ -204,7 +201,7 @@ Details and sizing are in `PHASE0_TEST_PLAN.md`.
 
 ## 11. Known Phase 0 limits
 
-T5, T8, and T13 are fixed in this tree. The four items below are accepted for Phase 0. Each ignored test demonstrates the behavior that is still true. `cargo test` skips them. `cargo test -- --ignored` runs them, and they pass for as long as the limit remains.
+T5, T8, T13, T18, T19, and T20 are fixed in this tree. T11 is the accepted Phase 0 limit. Its ignored test demonstrates the behavior that is still true. `cargo test` skips it. `cargo test -- --ignored` runs it, and it passes for as long as the limit remains. CRC-32 remains a checksum, not tamper evidence (T22).
 
 | ID | Limit | Ignored test |
 |---|---|---|
@@ -212,9 +209,9 @@ T5, T8, and T13 are fixed in this tree. The four items below are accepted for Ph
 | T8 | Fixed: the start-key badge is an argument of `Program` | `t8_invocation_delivers_start_key_badge` (not ignored; regression) |
 | T13 | Fixed: invalid destination slots are rejected before quota is charged | `t13_invalid_dest_slot_does_not_charge_quota` (not ignored; regression) |
 | T11 | Revocation and destruction are not journaled, so recovery restores the checkpoint's authority | `c6_revocation_is_undone_by_recovery` |
-| T18 | A corrupt newest committed image fails recovery; the previous generation is not tried | `c3_corrupt_newest_image_has_no_fallback` |
-| T19 | Journal records whose object was created after the checkpoint are dropped on replay | `c10_journal_created_after_checkpoint_drops_records` |
-| T20 | A bad frame in the middle of the journal drops later valid frames, and recovery still succeeds | `c9_mid_journal_corruption_drops_later_records` |
+| T18 | Fixed: recovery falls back to the newest older image whose header, CRC, and decode succeed, and reports every newer file it refused. A failed commit does not reuse a generation number or delete files. | `c3_corrupt_newest_image_has_no_fallback` (not ignored; regression) |
+| T19 | Fixed: a journal append before that object is in a checkpoint returns `NotYetDurable`. An orphan record already in an older log is listed on the recovery report. | `c10_journal_created_after_checkpoint_drops_records` (not ignored; regression) |
+| T20 | Fixed: mid-log corruption returns `JournalCorrupt`. `recover_lossy` keeps the prefix and names the dropped range. A torn tail stays a clean recovery. | `c9_mid_journal_corruption_drops_later_records` (not ignored; regression) |
 
 ### T11 — Revocation and destruction are not journaled
 
@@ -222,20 +219,14 @@ Disabling a forwarder or destroying an object after a checkpoint is undone if re
 
 Demonstrated by ignored test `c6_revocation_is_undone_by_recovery`.
 
-### T18 — No fallback when the newest committed image is corrupt
+### T18 — Fallback when a newer image does not verify
 
-`read_committed` loads only the generation named by `COMMIT`. A checksum failure on that image returns `CheckpointCorrupt`. Older `gen-N.bin` files remain on disk and are not opened.
+Recovery uses the generation named by `COMMIT` when that image's header, CRC, and decode succeed. Otherwise it tries older `gen-N.bin` files, newest first, and reports each newer file it refused. What remains: CRC-32 is not tamper evidence (T22), and there is no operator call that rolls back to an older image while the newest one still verifies.
 
-Demonstrated by ignored test `c3_corrupt_newest_image_has_no_fallback`.
+### T19 — A journal has to be checkpointed before it is used
 
-### T19 — Post-checkpoint journal records need their object in the image
+`journal_note`, `journal_intent`, and `journal_complete` return `NotYetDurable` when the journal object is not in a committed checkpoint. Create the journal, checkpoint, then append. A record already stored in an older log, whose object is missing from the image recovery loaded, is listed in `orphan_records` and is not applied.
 
-A journal record whose journal object was created after the last checkpoint is skipped by `replay_record`. Recovery succeeds. The bytes stay in `JOURNAL.log`, and the journal object is absent from the restored image, so the note is not applied.
+### T20 — Mid-journal corruption is an error
 
-Demonstrated by ignored test `c10_journal_created_after_checkpoint_drops_records`.
-
-### T20 — Mid-journal corruption drops later records
-
-`decode_frames` stops at the first frame with a bad length or CRC. Later frames that would check on their own are not applied. Recovery still returns the checkpoint plus the prefix of the log.
-
-Demonstrated by ignored test `c9_mid_journal_corruption_drops_later_records`.
+A torn tail is ignored. A bad frame with any later valid frame makes `recover` return `JournalCorrupt { offset }`. `recover_lossy` applies only the valid prefix and records the dropped byte range. CRC-32 still does not show that a frame was forged rather than damaged (T22).

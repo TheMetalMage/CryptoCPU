@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::key::{DataRights, Key, KeyKind, KeyLabel, Weaken};
 use crate::object::{Header, Object, OBJECT_COST, PAGE_COST, SLOT_COUNT};
 use crate::oid::Oid;
-use crate::store::{FaultPoint, Store};
+use crate::store::{FaultPoint, Store, RETAINED_GENERATIONS};
 
 use super::{Kernel, NewProcess, Program};
 
@@ -2865,8 +2865,12 @@ fn corrupt_receive_range_is_rejected() {
         let tmp = TmpDir::new("bad-range");
         let mut store = Store::open(&tmp.0).unwrap();
         store.commit_image(1, &bad).unwrap();
+        // A store whose only image fails to decode reports every rejected file.
+        // The previous assertion was `CheckpointCorrupt("bad receive range")`
+        // from decoding that image directly.
         match Kernel::recover(&store) {
-            Err(Error::CheckpointCorrupt("bad receive range")) => {}
+            Err(Error::NoRecoverableCheckpoint(detail))
+                if detail.contains("gen-1.bin") && detail.contains("bad receive range") => {}
             Err(err) => panic!("start {start} len {len}: {err}"),
             Ok(_) => panic!("start {start} len {len} was accepted"),
         }
@@ -3366,6 +3370,7 @@ fn p6_disabled_forwarder_fails_on_every_path() {
     kernel.create_page(root, 3, 12).unwrap();
 
     kernel.fetch_key(root, 2, 5, 15).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
     kernel.journal_note(root, 15, b"ok", &mut store).unwrap();
     kernel.disable_forwarder(root, 15).unwrap();
     assert_eq!(
@@ -3551,6 +3556,7 @@ proptest! {
         let mut kernel = Kernel::boot(QUOTA);
         let root = kernel.root();
         kernel.create_journal(root, 0, 1).unwrap();
+        kernel.checkpoint(&mut store).unwrap();
         let mut log = Vec::new();
         for op in &first {
             apply_journal(&mut kernel, root, &mut store, op, &mut log);
@@ -3755,10 +3761,9 @@ proptest! {
     }
 }
 
-/// Known phase 0 limit T18: recovery reads only the generation named by COMMIT.
-/// A corrupt newest image is an error even when the previous generation is intact.
+/// T18: a corrupt newest image falls back to the previous generation.
+/// The old assertion expected `CheckpointCorrupt` and no fallback.
 #[test]
-#[ignore = "known phase 0 limit T18: corrupt newest image does not fall back"]
 fn c3_corrupt_newest_image_has_no_fallback() {
     let (tmp, mut store, mut kernel, root) = checkpoint_pair("c3");
     mark(&mut kernel, root, b"v2");
@@ -3768,11 +3773,18 @@ fn c3_corrupt_newest_image_has_no_fallback() {
     let mut bytes = fs::read(&path).unwrap();
     bytes[20] ^= 0xff;
     fs::write(&path, bytes).unwrap();
-    match Kernel::recover(&store) {
-        Err(Error::CheckpointCorrupt(_)) => {}
-        Err(err) => panic!("unexpected recovery error {err}"),
-        Ok(_) => panic!("corrupt newest image was accepted"),
-    }
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v1");
+    assert_eq!(report.generation, 1);
+    assert!(
+        report
+            .newer_rejected
+            .iter()
+            .any(|file| file.name == "gen-2.bin"),
+        "{:?}",
+        report.newer_rejected
+    );
+    assert!(report.dropped_journal.is_none());
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3912,10 +3924,9 @@ fn c8_torn_journal_tail_keeps_earlier_records() {
     );
 }
 
-/// Known phase 0 limit T20: a bad frame stops decoding, and later valid frames
-/// are dropped. Recovery still succeeds.
+/// T20: a bad frame followed by a later valid frame is `JournalCorrupt`.
+/// The old assertion treated that as a successful recovery with a short log.
 #[test]
-#[ignore = "known phase 0 limit T20: mid-journal corruption drops later records"]
 fn c9_mid_journal_corruption_drops_later_records() {
     let tmp = TmpDir::new("c9");
     let mut store = Store::open(&tmp.0).unwrap();
@@ -3925,23 +3936,43 @@ fn c9_mid_journal_corruption_drops_later_records() {
     kernel.checkpoint(&mut store).unwrap();
     kernel.journal_note(root, 1, b"first", &mut store).unwrap();
     kernel.journal_note(root, 1, b"second", &mut store).unwrap();
+    kernel.journal_note(root, 1, b"third", &mut store).unwrap();
     let path = tmp.0.join("JOURNAL.log");
-    let mut bytes = fs::read(&path).unwrap();
+    let bytes = fs::read(&path).unwrap();
     let starts = frame_starts(&bytes);
-    assert!(starts.len() >= 2);
-    bytes[starts[0] + 4] ^= 0xff;
+    assert_eq!(starts.len(), 3);
+    for (frame, prefix) in [(0, 0), (1, 1)] {
+        let from = starts[frame];
+        let to = starts.get(frame + 1).copied().unwrap_or(bytes.len());
+        for index in from..to {
+            let mut flipped = bytes.clone();
+            flipped[index] ^= 0xff;
+            fs::write(&path, &flipped).unwrap();
+            match Kernel::recover(&store) {
+                Err(Error::JournalCorrupt { offset }) => {
+                    assert_eq!(offset, from as u64, "flip at {index}");
+                }
+                Err(err) => panic!("flip at {index}: {err}"),
+                Ok(_) => panic!("flip at {index} recovered as a clean log"),
+            }
+            let (restored, report) = Kernel::recover_lossy(&store).unwrap();
+            let dropped = report
+                .dropped_journal
+                .expect("lossy recovery must name the drop");
+            assert_eq!(dropped.start, from as u64);
+            assert_eq!(dropped.end, flipped.len() as u64);
+            assert_eq!(restored.journal_notes(root, 1).unwrap().len(), prefix);
+        }
+    }
     fs::write(&path, &bytes).unwrap();
-    let restored = Kernel::recover(&store).unwrap();
-    assert!(
-        restored.journal_notes(root, 1).unwrap().is_empty(),
-        "later valid record was kept"
-    );
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert!(report.dropped_journal.is_none());
+    assert_eq!(restored.journal_notes(root, 1).unwrap().len(), 3);
 }
 
-/// Known phase 0 limit T19: a note whose journal object was created after the
-/// checkpoint is omitted on replay. Recovery succeeds and the object is absent.
+/// T19: appending to a journal that is not in a checkpoint fails closed.
+/// The old assertion recovered successfully and dropped the note.
 #[test]
-#[ignore = "known phase 0 limit T19: post-checkpoint journal object drops its records"]
 fn c10_journal_created_after_checkpoint_drops_records() {
     let tmp = TmpDir::new("c10");
     let mut store = Store::open(&tmp.0).unwrap();
@@ -3949,9 +3980,239 @@ fn c10_journal_created_after_checkpoint_drops_records() {
     let root = kernel.root();
     kernel.checkpoint(&mut store).unwrap();
     kernel.create_journal(root, 0, 1).unwrap();
-    kernel.journal_note(root, 1, b"late", &mut store).unwrap();
-    let log = fs::read(tmp.0.join("JOURNAL.log")).unwrap();
-    assert!(!log.is_empty());
-    let restored = Kernel::recover(&store).unwrap();
+    assert_eq!(
+        kernel
+            .journal_note(root, 1, b"late", &mut store)
+            .unwrap_err(),
+        Error::NotYetDurable
+    );
+    assert!(!tmp.0.join("JOURNAL.log").exists());
+    assert!(kernel.describe_slot(root, 1).unwrap().is_some());
+
+    kernel.checkpoint(&mut store).unwrap();
+    kernel.journal_note(root, 1, b"kept", &mut store).unwrap();
+    let path = tmp.0.join("gen-2.bin");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[20] ^= 0xff;
+    fs::write(&path, bytes).unwrap();
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
     assert!(restored.describe_slot(root, 1).unwrap().is_none());
+    assert_eq!(report.orphan_records.len(), 1);
+    assert!(report.orphan_records[0].seq >= 1);
+}
+
+#[test]
+fn truncated_newest_image_falls_back_to_a_complete_generation() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("trunc-gen");
+    mark(&mut kernel, root, b"v2");
+    kernel.checkpoint(&mut store).unwrap();
+    let (v1, v2) = saved_images(&tmp.0);
+    let path = tmp.0.join("gen-2.bin");
+    let bytes = fs::read(&path).unwrap();
+    let mut offsets: Vec<usize> = (0..24).map(|step| bytes.len() * step / 24).collect();
+    offsets.push(bytes.len());
+    offsets.sort_unstable();
+    offsets.dedup();
+    assert!(offsets.len() >= 20, "{}", offsets.len());
+    for offset in offsets {
+        fs::write(&path, &bytes[..offset]).unwrap();
+        let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+        let got = restored
+            .encode_image(restored.committed_generation())
+            .unwrap();
+        if offset == bytes.len() {
+            assert_eq!(got, v2, "full file");
+            assert!(report.newer_rejected.is_empty());
+        } else {
+            assert_eq!(got, v1, "truncate at {offset}");
+            assert_eq!(report.generation, 1);
+            assert!(report
+                .newer_rejected
+                .iter()
+                .any(|file| file.name == "gen-2.bin"));
+        }
+        let _ = root;
+    }
+}
+
+#[test]
+fn corrupt_commit_still_finds_the_newest_valid_image() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("bad-commit");
+    mark(&mut kernel, root, b"v2");
+    kernel.checkpoint(&mut store).unwrap();
+    fs::write(tmp.0.join("COMMIT"), b"not a commit record").unwrap();
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v2");
+    assert_eq!(report.generation, 2);
+    assert!(report
+        .newer_rejected
+        .iter()
+        .any(|file| file.name == "COMMIT"));
+}
+
+#[test]
+fn failed_commit_does_not_reuse_a_generation() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("monotonic");
+    let first = kernel.committed_generation();
+    mark(&mut kernel, root, b"v2");
+    let attempted = kernel.next_generation();
+    store.inject_fault(FaultPoint::AfterCommitRename);
+    assert_eq!(
+        kernel.checkpoint(&mut store).unwrap_err(),
+        Error::FaultInjected
+    );
+    let (visible, _) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(visible.read_page(root, 1, 0, 2).unwrap(), b"v2");
+    assert_eq!(visible.committed_generation(), attempted);
+    mark(&mut kernel, root, b"v3");
+    let third = kernel.checkpoint(&mut store).unwrap();
+    let seen = [first, attempted, third];
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+    let newest = tmp.0.join(format!("gen-{third}.bin"));
+    let mut bytes = fs::read(&newest).unwrap();
+    bytes[20] ^= 0xff;
+    fs::write(&newest, bytes).unwrap();
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v2");
+    assert_eq!(report.generation, attempted);
+    assert!(tmp.0.join(format!("gen-{attempted}.bin")).is_file());
+}
+
+#[test]
+fn retention_keeps_n_images_and_the_committed_generation() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("retain");
+    for step in 0..5 {
+        mark(&mut kernel, root, &[b'a' + step]);
+        kernel.checkpoint(&mut store).unwrap();
+    }
+    let bins = generation_bins(&tmp.0);
+    assert_eq!(bins.len(), RETAINED_GENERATIONS);
+    let committed = commit_generation(&tmp.0);
+    assert!(bins.contains(&committed));
+    assert!(tmp.0.join(format!("gen-{committed}.bin")).is_file());
+    assert!(partials(&tmp.0).is_empty());
+
+    let before = generation_bins(&tmp.0);
+    store.inject_fault(FaultPoint::BeforeCommitRename);
+    mark(&mut kernel, root, b"nope");
+    assert_eq!(
+        kernel.checkpoint(&mut store).unwrap_err(),
+        Error::FaultInjected
+    );
+    let after = generation_bins(&tmp.0);
+    assert!(before.iter().all(|generation| after.contains(generation)));
+    assert_eq!(commit_generation(&tmp.0), committed);
+    assert!(tmp.0.join(format!("gen-{committed}.bin")).is_file());
+    assert!(!partials(&tmp.0).is_empty());
+}
+
+#[test]
+fn no_valid_image_names_each_rejected_file() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("none-valid");
+    mark(&mut kernel, root, b"v2");
+    kernel.checkpoint(&mut store).unwrap();
+    for name in ["gen-1.bin", "gen-2.bin"] {
+        let path = tmp.0.join(name);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[20] ^= 0xff;
+        fs::write(&path, bytes).unwrap();
+    }
+    fs::write(tmp.0.join("COMMIT"), b"xxxx").unwrap();
+    let detail = match Kernel::recover(&store) {
+        Err(Error::NoRecoverableCheckpoint(detail)) => detail,
+        Err(err) => panic!("{err}"),
+        Ok(_) => panic!("a store with no valid image recovered"),
+    };
+    assert!(detail.contains("COMMIT"), "{detail}");
+    assert!(detail.contains("gen-1.bin"), "{detail}");
+    assert!(detail.contains("gen-2.bin"), "{detail}");
+}
+
+fn generation_bins(dir: &Path) -> Vec<u64> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        let Some(rest) = name.strip_prefix("gen-") else {
+            continue;
+        };
+        let Some(number) = rest.strip_suffix(".bin") else {
+            continue;
+        };
+        found.push(number.parse().unwrap());
+    }
+    found.sort_unstable();
+    found
+}
+
+fn partials(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".partial") {
+            found.push(name.into_owned());
+        }
+    }
+    found
+}
+
+fn commit_generation(dir: &Path) -> u64 {
+    let commit = fs::read(dir.join("COMMIT")).unwrap();
+    u64::from_le_bytes(commit[4..12].try_into().unwrap())
+}
+
+proptest! {
+    #![proptest_config(io_config())]
+    #[test]
+    fn recovery_after_a_random_write_boundary_names_the_generation(
+        ops in prop::collection::vec(op_strategy(), 0..12),
+        more in prop::collection::vec(op_strategy(), 0..8),
+        boundary in 0u8..4,
+        at in 0usize..8_000,
+    ) {
+        let tmp = TmpDir::new("boundary");
+        let mut store = Store::open(&tmp.0).unwrap();
+        let (mut kernel, model) = harness();
+        for op in &ops {
+            let actor = Oid(model.actor_raw(op.actor()));
+            let _ = kernel_apply(&mut kernel, actor, op);
+        }
+        prop_assume!(kernel.checkpoint(&mut store).is_ok());
+        let saved_generation = kernel.committed_generation();
+        let saved = kernel.encode_image(saved_generation).unwrap();
+        for op in &more {
+            let actor = Oid(model.actor_raw(op.actor()));
+            let _ = kernel_apply(&mut kernel, actor, op);
+        }
+        let attempted = kernel.next_generation();
+        let attempted_image = kernel.encode_image(attempted).unwrap();
+        match boundary {
+            0 => store.inject_fault(FaultPoint::BeforeSnapshotRename),
+            1 => store.inject_fault(FaultPoint::TruncateGeneration { at }),
+            2 => store.inject_fault(FaultPoint::BeforeCommitRename),
+            _ => store.inject_fault(FaultPoint::AfterCommitRename),
+        }
+        let crashed = kernel.checkpoint(&mut store);
+        if crashed == Err(Error::Busy) {
+            let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+            let got = restored.encode_image(restored.committed_generation()).unwrap();
+            prop_assert_eq!(got, saved);
+            prop_assert_eq!(report.generation, saved_generation);
+            prop_assert!(report.dropped_journal.is_none());
+            return Ok(());
+        }
+        prop_assert_eq!(crashed, Err(Error::FaultInjected));
+        let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+        let got = restored.encode_image(restored.committed_generation()).unwrap();
+        if boundary == 3 {
+            prop_assert_eq!(got, attempted_image);
+            prop_assert_eq!(report.generation, attempted);
+        } else {
+            prop_assert_eq!(got, saved);
+            prop_assert_eq!(report.generation, saved_generation);
+        }
+        prop_assert!(report.dropped_journal.is_none());
+        prop_assert!(report.newer_rejected.is_empty());
+    }
 }
