@@ -51,6 +51,23 @@ pub struct OrphanRecord {
     pub payload_len: u64,
 }
 
+/// What an authority-log record asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityAction {
+    DisableForwarder,
+    Destroy,
+}
+
+/// An authority record whose object was not in the restored image and did not
+/// appear while the log was replayed. The record is not applied and is not dropped
+/// silently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvedAuthority {
+    pub seq: u64,
+    pub oid: Oid,
+    pub action: AuthorityAction,
+}
+
 /// What recovery used, and what it refused.
 ///
 /// `dropped_journal` is set for a lossy recovery or, when `recover` is used,
@@ -68,10 +85,21 @@ pub struct RecoveryReport {
     /// Bytes at the end of the journal that were not a finished frame.
     pub ignored_tail: u64,
     pub orphan_records: Vec<OrphanRecord>,
+    /// Mid-log damage in `auth.log`. Set on a lossy recovery. `recover` returns
+    /// [`Error::JournalCorrupt`] instead of a report when this is set.
+    pub auth_dropped: Option<DroppedBytes>,
+    /// Torn or zero-filled suffix of `auth.log`.
+    pub auth_ignored_tail: u64,
+    /// Authority records that named an object the restored image never contained.
+    pub unresolved_authority: Vec<UnresolvedAuthority>,
 }
 
 /// Image codec version. Process records include the receive range.
-const IMAGE_VERSION: u32 = 3;
+/// Version 4 adds `auth_seq`, the last authority-log record reflected in the image.
+const IMAGE_VERSION: u32 = 4;
+
+const AUTH_DISABLE: u8 = 1;
+const AUTH_DESTROY: u8 = 2;
 
 const MAX_JOURNAL_PAYLOAD: usize = 64 * 1024;
 
@@ -90,6 +118,8 @@ pub struct Kernel {
     /// Journal objects present in the last successful checkpoint.
     durable_journals: BTreeSet<Oid>,
     journal_seq: u64,
+    /// Last authority-log sequence reflected in memory. Zero means none.
+    auth_seq: u64,
     root: Oid,
     programs: BTreeMap<u32, Program>,
 }
@@ -105,6 +135,7 @@ impl Kernel {
             next_generation: 1,
             durable_journals: BTreeSet::new(),
             journal_seq: 0,
+            auth_seq: 0,
             root: Oid(0),
             programs: BTreeMap::new(),
         };
@@ -619,7 +650,11 @@ impl Kernel {
         }
     }
 
-    pub fn disable_forwarder(&mut self, actor: Oid, slot: usize) -> Result<()> {
+    /// Disables the forwarder in `slot`.
+    ///
+    /// The authority record is appended and synced before the in-memory change.
+    /// If the append fails, memory is unchanged.
+    pub fn disable_forwarder(&mut self, actor: Oid, slot: usize, store: &mut Store) -> Result<()> {
         let key = self.slot_key(actor, slot)?;
         if key.sensory || !matches!(key.kind, KeyKind::Forwarder) {
             return Err(if matches!(key.kind, KeyKind::Forwarder) {
@@ -630,16 +665,25 @@ impl Kernel {
                 }
             });
         }
+        match self.objects.get(&key.oid) {
+            Some(Object::Forwarder(fwd)) if fwd.header.alloc == key.alloc => {}
+            Some(Object::Forwarder(_)) | Some(Object::Tombstone { .. }) => {
+                return Err(Error::StaleKey)
+            }
+            Some(_) => {
+                return Err(Error::WrongType {
+                    expected: "forwarder",
+                })
+            }
+            None => return Err(Error::MissingObject),
+        }
+        self.record_authority(AUTH_DISABLE, key.oid, store)?;
         match self.objects.get_mut(&key.oid) {
             Some(Object::Forwarder(fwd)) if fwd.header.alloc == key.alloc => {
                 fwd.enabled = false;
                 Ok(())
             }
-            Some(Object::Forwarder(_)) | Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
-            Some(_) => Err(Error::WrongType {
-                expected: "forwarder",
-            }),
-            None => Err(Error::MissingObject),
+            _ => Err(Error::StaleKey),
         }
     }
 
@@ -647,7 +691,13 @@ impl Kernel {
     ///
     /// Forwarders are not followed: destroying a forwarder key revokes that
     /// indirection, and does not destroy the target.
-    pub fn destroy(&mut self, actor: Oid, slot: usize) -> Result<()> {
+    /// Destroys the object named directly by the key in `slot`.
+    ///
+    /// Forwarders are not followed: destroying a forwarder key revokes that
+    /// indirection, and does not destroy the target. The authority record is
+    /// appended and synced before the in-memory change. If the append fails,
+    /// memory is unchanged.
+    pub fn destroy(&mut self, actor: Oid, slot: usize, store: &mut Store) -> Result<()> {
         let key = self.slot_key(actor, slot)?;
         if key.sensory {
             return Err(Error::InsufficientRights);
@@ -667,6 +717,7 @@ impl Kernel {
                 return Err(Error::InsufficientRights)
             }
         }
+        self.record_authority(AUTH_DESTROY, key.oid, store)?;
         self.destroy_oid(key.oid)
     }
 
@@ -814,12 +865,16 @@ impl Kernel {
 
     pub fn checkpoint(&mut self, store: &mut Store) -> Result<u64> {
         self.ensure_quiescent()?;
+        self.catch_up_authority(store)?;
         let generation = self.next_generation;
         self.next_generation = self.next_generation.saturating_add(1);
         let image = self.encode_image(generation)?;
         store.commit_image(generation, &image)?;
         self.committed_generation = generation;
         self.mark_journals_durable();
+        if let Err(err) = store.retain_auth_after(self.auth_seq) {
+            store.record_warning(format!("auth log truncate: {err}"));
+        }
         Ok(generation)
     }
 
@@ -857,6 +912,8 @@ impl Kernel {
         }
         let journal = store.read_journal()?;
         let scan = ser::scan_journal(&journal)?;
+        let auth = store.read_auth()?;
+        let auth_scan = ser::scan_auth(&auth)?;
         let mut orphans = Vec::new();
         for (offset, payload) in &scan.frames {
             match kernel.replay_record(payload) {
@@ -875,30 +932,77 @@ impl Kernel {
                 Err(_) => {
                     return finish_journal(
                         kernel,
-                        loaded.generation,
-                        loaded.newer_rejected,
+                        &loaded,
                         orphans,
-                        Some(DroppedBytes {
-                            start: *offset as u64,
-                            end: journal.len() as u64,
-                        }),
-                        scan.ignored_tail,
+                        (
+                            Some(DroppedBytes {
+                                start: *offset as u64,
+                                end: journal.len() as u64,
+                            }),
+                            scan.ignored_tail,
+                        ),
+                        (None, auth_scan.ignored_tail, Vec::new()),
                         lossy,
                     );
                 }
+            }
+        }
+        let mut unresolved = Vec::new();
+        let mut pending = Vec::new();
+        for (offset, payload) in &auth_scan.frames {
+            match kernel.replay_authority(payload) {
+                Ok(AuthReplay::Pending(record)) => pending.push((*offset, record)),
+                Ok(AuthReplay::Done) => {}
+                Err(_) => {
+                    return finish_journal(
+                        kernel,
+                        &loaded,
+                        orphans,
+                        (
+                            scan.dropped.map(|(start, end)| DroppedBytes {
+                                start: start as u64,
+                                end: end as u64,
+                            }),
+                            scan.ignored_tail,
+                        ),
+                        (
+                            Some(DroppedBytes {
+                                start: *offset as u64,
+                                end: auth.len() as u64,
+                            }),
+                            auth_scan.ignored_tail,
+                            unresolved,
+                        ),
+                        lossy,
+                    );
+                }
+            }
+        }
+        for (_offset, record) in pending {
+            match kernel.replay_authority_record(record.seq, record.action, record.oid) {
+                AuthReplay::Pending(record) => {
+                    if record.seq > kernel.auth_seq {
+                        kernel.auth_seq = record.seq;
+                    }
+                    unresolved.push(record);
+                }
+                AuthReplay::Done => {}
             }
         }
         let dropped = scan.dropped.map(|(start, end)| DroppedBytes {
             start: start as u64,
             end: end as u64,
         });
+        let auth_dropped = auth_scan.dropped.map(|(start, end)| DroppedBytes {
+            start: start as u64,
+            end: end as u64,
+        });
         finish_journal(
             kernel,
-            loaded.generation,
-            loaded.newer_rejected,
+            &loaded,
             orphans,
-            dropped,
-            scan.ignored_tail,
+            (dropped, scan.ignored_tail),
+            (auth_dropped, auth_scan.ignored_tail, unresolved),
             lossy,
         )
     }
@@ -1313,6 +1417,112 @@ impl Kernel {
         }
     }
 
+    fn record_authority(&mut self, op: u8, oid: Oid, store: &mut Store) -> Result<()> {
+        let seq = self.next_auth_seq(store)?;
+        let mut raw = Vec::with_capacity(8 + 1 + 16);
+        raw.extend_from_slice(&seq.to_le_bytes());
+        raw.push(op);
+        raw.extend_from_slice(&oid.raw().to_le_bytes());
+        store.append_auth(&ser::frame(&raw))?;
+        self.auth_seq = seq;
+        Ok(())
+    }
+
+    /// Next sequence number, past both memory and any complete record already in the file.
+    ///
+    /// A failed append can leave a frame on disk without advancing `auth_seq`.
+    /// Reusing that number would make recovery keep the unacknowledged record
+    /// and skip the next acknowledged one.
+    fn next_auth_seq(&self, store: &Store) -> Result<u64> {
+        let mut max = self.auth_seq;
+        let bytes = store.read_auth()?;
+        if let Ok(scan) = ser::scan_auth(&bytes) {
+            for (_, payload) in scan.frames {
+                if payload.len() >= 8 {
+                    let seq = u64::from_le_bytes(payload[..8].try_into().expect("8 bytes"));
+                    if seq > max {
+                        max = seq;
+                    }
+                }
+            }
+        }
+        Ok(max.saturating_add(1))
+    }
+
+    /// Applies durable authority records that an earlier failed call left on disk.
+    fn catch_up_authority(&mut self, store: &Store) -> Result<()> {
+        let bytes = store.read_auth()?;
+        let scan = match ser::scan_auth(&bytes) {
+            Ok(scan) if scan.dropped.is_none() => scan,
+            _ => return Ok(()),
+        };
+        let mut pending = Vec::new();
+        for (_, payload) in scan.frames {
+            match self.replay_authority(&payload)? {
+                AuthReplay::Pending(record) => pending.push(record),
+                AuthReplay::Done => {}
+            }
+        }
+        for record in pending {
+            if let AuthReplay::Pending(record) =
+                self.replay_authority_record(record.seq, record.action, record.oid)
+            {
+                if record.seq > self.auth_seq {
+                    self.auth_seq = record.seq;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_authority(&mut self, payload: &[u8]) -> Result<AuthReplay> {
+        if payload.len() != 8 + 1 + 16 {
+            return Err(Error::CheckpointCorrupt("bad auth record"));
+        }
+        let seq = u64::from_le_bytes(payload[..8].try_into().expect("8 bytes"));
+        let action = match payload[8] {
+            AUTH_DISABLE => AuthorityAction::DisableForwarder,
+            AUTH_DESTROY => AuthorityAction::Destroy,
+            _ => return Err(Error::CheckpointCorrupt("bad auth op")),
+        };
+        let oid = Oid(u128::from_le_bytes(
+            payload[9..25].try_into().expect("16 bytes"),
+        ));
+        Ok(self.replay_authority_record(seq, action, oid))
+    }
+
+    fn replay_authority_record(
+        &mut self,
+        seq: u64,
+        action: AuthorityAction,
+        oid: Oid,
+    ) -> AuthReplay {
+        if seq <= self.auth_seq {
+            return AuthReplay::Done;
+        }
+        let applied = match action {
+            AuthorityAction::DisableForwarder => match self.objects.get_mut(&oid) {
+                Some(Object::Forwarder(fwd)) => {
+                    fwd.enabled = false;
+                    true
+                }
+                Some(Object::Tombstone { .. }) => true,
+                Some(_) | None => false,
+            },
+            AuthorityAction::Destroy => match self.objects.get(&oid) {
+                None => false,
+                Some(Object::Tombstone { .. }) => true,
+                Some(_) => self.destroy_oid(oid).is_ok(),
+            },
+        };
+        if applied {
+            self.auth_seq = seq;
+            AuthReplay::Done
+        } else {
+            AuthReplay::Pending(UnresolvedAuthority { seq, oid, action })
+        }
+    }
+
     fn replay_record(&mut self, payload: &[u8]) -> Result<Replay> {
         let (seq, journal, entry) = decode_log(payload)?;
         if seq <= self.journal_seq {
@@ -1576,6 +1786,7 @@ impl Kernel {
         w.u128(self.next_oid);
         w.u64(self.next_brand);
         w.u64(self.journal_seq);
+        w.u64(self.auth_seq);
         w.u128(self.root.raw());
         w.u32(self.objects.len() as u32);
         for (oid, object) in &self.objects {
@@ -1611,6 +1822,7 @@ impl Kernel {
         let next_oid = r.u128()?;
         let next_brand = r.u64()?;
         let journal_seq = r.u64()?;
+        let auth_seq = r.u64()?;
         let root = Oid(r.u128()?);
         let count = r.u32()? as usize;
         let mut objects = BTreeMap::new();
@@ -1633,10 +1845,16 @@ impl Kernel {
             next_generation: generation.saturating_add(1),
             durable_journals,
             journal_seq,
+            auth_seq,
             root,
             programs: BTreeMap::new(),
         })
     }
+}
+
+enum AuthReplay {
+    Done,
+    Pending(UnresolvedAuthority),
 }
 
 enum Replay {
@@ -1651,15 +1869,21 @@ enum Replay {
 
 fn finish_journal(
     kernel: Kernel,
-    generation: u64,
-    newer_rejected: Vec<RejectedFile>,
+    loaded: &crate::store::LoadedCheckpoint,
     orphan_records: Vec<OrphanRecord>,
-    dropped: Option<DroppedBytes>,
-    ignored_tail: u64,
+    journal: (Option<DroppedBytes>, u64),
+    auth: (Option<DroppedBytes>, u64, Vec<UnresolvedAuthority>),
     lossy: bool,
 ) -> Result<(Kernel, RecoveryReport)> {
-    if let Some(dropped) = dropped.as_ref() {
-        if !lossy {
+    let (dropped, ignored_tail) = journal;
+    let (auth_dropped, auth_ignored_tail, unresolved_authority) = auth;
+    if !lossy {
+        if let Some(dropped) = dropped.as_ref() {
+            return Err(Error::JournalCorrupt {
+                offset: dropped.start,
+            });
+        }
+        if let Some(dropped) = auth_dropped.as_ref() {
             return Err(Error::JournalCorrupt {
                 offset: dropped.start,
             });
@@ -1668,11 +1892,14 @@ fn finish_journal(
     Ok((
         kernel,
         RecoveryReport {
-            generation,
-            newer_rejected,
+            generation: loaded.generation,
+            newer_rejected: loaded.newer_rejected.clone(),
             dropped_journal: dropped,
             ignored_tail,
             orphan_records,
+            auth_dropped,
+            auth_ignored_tail,
+            unresolved_authority,
         },
     ))
 }

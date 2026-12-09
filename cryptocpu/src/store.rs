@@ -26,6 +26,12 @@ pub enum FaultPoint {
     TruncateGeneration { at: usize },
     /// `COMMIT` is durable, then retention returns an error.
     RetentionFails,
+    /// The authority record is not written.
+    BeforeAuthWrite,
+    /// The authority bytes are in the file, and the file is not yet synced.
+    BeforeAuthFsync,
+    /// The authority file is synced, and the directory is not.
+    AfterAuthFsync,
 }
 
 /// One image recovery refused before it found a usable generation.
@@ -71,6 +77,12 @@ impl Store {
     /// the last call.
     pub fn take_retention_warning(&mut self) -> Option<String> {
         self.retention_warning.take()
+    }
+
+    pub(crate) fn record_warning(&mut self, warning: impl Into<String>) {
+        if self.retention_warning.is_none() {
+            self.retention_warning = Some(warning.into());
+        }
     }
 
     pub fn inject_fault(&mut self, fault: FaultPoint) {
@@ -228,12 +240,74 @@ impl Store {
     }
 
     pub(crate) fn read_journal(&self) -> Result<Vec<u8>> {
-        let path = self.dir.join("JOURNAL.log");
-        match fs::read(&path) {
-            Ok(bytes) => Ok(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(err) => Err(error::io(err)),
+        read_log(&self.dir.join("JOURNAL.log"))
+    }
+
+    /// Appends one framed authority record and syncs it before returning.
+    ///
+    /// Faults fire before the write, after the write and before the file sync,
+    /// or after the file sync and before the directory sync. A fault returns
+    /// [`Error::FaultInjected`] and leaves any earlier bytes already written.
+    pub(crate) fn append_auth(&mut self, payload: &[u8]) -> Result<()> {
+        if self.fault == Some(FaultPoint::BeforeAuthWrite) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
         }
+        let path = self.dir.join("auth.log");
+        let existing = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(error::io)?;
+        if existing == 0 {
+            file.write_all(crate::ser::AUTH_MAGIC).map_err(error::io)?;
+        }
+        file.write_all(payload).map_err(error::io)?;
+        if self.fault == Some(FaultPoint::BeforeAuthFsync) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
+        }
+        file.sync_all().map_err(error::io)?;
+        if self.fault == Some(FaultPoint::AfterAuthFsync) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
+        }
+        sync_dir(&self.dir)?;
+        Ok(())
+    }
+
+    pub(crate) fn read_auth(&self) -> Result<Vec<u8>> {
+        read_log(&self.dir.join("auth.log"))
+    }
+
+    /// Rewrites `auth.log` so only records with `seq` greater than `auth_seq` remain.
+    pub(crate) fn retain_auth_after(&mut self, auth_seq: u64) -> Result<()> {
+        let path = self.dir.join("auth.log");
+        if !path.exists() {
+            return Ok(());
+        }
+        let bytes = read_log(&path)?;
+        let scan = crate::ser::scan_auth(&bytes)?;
+        if scan.dropped.is_some() {
+            return Ok(());
+        }
+        let mut kept = Vec::new();
+        for (_, payload) in scan.frames {
+            if payload.len() < 8 {
+                continue;
+            }
+            let seq = u64::from_le_bytes(payload[..8].try_into().expect("8 bytes"));
+            if seq > auth_seq {
+                kept.extend_from_slice(&crate::ser::frame(&payload));
+            }
+        }
+        let mut file = File::create(&path).map_err(error::io)?;
+        file.write_all(crate::ser::AUTH_MAGIC).map_err(error::io)?;
+        file.write_all(&kept).map_err(error::io)?;
+        file.sync_all().map_err(error::io)?;
+        sync_dir(&self.dir)?;
+        Ok(())
     }
 
     fn read_commit_pointer(&self) -> core::result::Result<CommitPointer, String> {
@@ -319,6 +393,14 @@ fn generation_of(name: &str) -> Option<u64> {
         return None;
     }
     number.parse().ok()
+}
+
+fn read_log(path: &Path) -> Result<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(error::io(err)),
+    }
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {

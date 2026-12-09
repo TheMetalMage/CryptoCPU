@@ -41,7 +41,10 @@ mod ser;
 mod store;
 
 pub use error::{Error, Result};
-pub use kernel::{DroppedBytes, Kernel, NewProcess, OrphanRecord, Program, RecoveryReport};
+pub use kernel::{
+    AuthorityAction, DroppedBytes, Kernel, NewProcess, OrphanRecord, Program, RecoveryReport,
+    UnresolvedAuthority,
+};
 pub use key::{DataRights, KeyLabel, SlotView, Weaken};
 pub use oid::Oid;
 pub use scenario::run as run_demo;

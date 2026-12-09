@@ -105,31 +105,37 @@ fn rights_only_shrink_and_sense_is_transitive() {
 
 #[test]
 fn destroyed_keys_go_stale_and_oids_are_not_reused() {
+    let dir = scratch("destroy");
+    let mut store = Store::open(&dir).unwrap();
     let mut kernel = Kernel::boot(1_000_000);
     let root = kernel.root();
     let first = kernel.create_page(root, 0, 1).unwrap();
     kernel.copy_key(root, 1, 2, Weaken::None).unwrap();
-    kernel.destroy(root, 1).unwrap();
+    kernel.destroy(root, 1, &mut store).unwrap();
     assert_eq!(
         kernel.read_page(root, 2, 0, 1).unwrap_err(),
         Error::StaleKey
     );
     let second = kernel.create_page(root, 0, 3).unwrap();
     assert_ne!(first, second);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn space_bank_destruction_reclaims_allocations() {
+    let dir = scratch("bank");
+    let mut store = Store::open(&dir).unwrap();
     let mut kernel = Kernel::boot(1_000_000);
     let root = kernel.root();
     kernel.create_space_bank(root, 0, 8192, 1).unwrap();
     kernel.create_page(root, 1, 2).unwrap();
     kernel.write_page(root, 2, 0, b"x").unwrap();
-    kernel.destroy(root, 1).unwrap();
+    kernel.destroy(root, 1, &mut store).unwrap();
     assert_eq!(
         kernel.read_page(root, 2, 0, 1).unwrap_err(),
         Error::StaleKey
     );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -247,6 +253,8 @@ fn torn_journal_tail_does_not_drop_the_previous_record() {
 
 #[test]
 fn forwarder_disable_removes_authority_but_not_the_stored_target() {
+    let dir = scratch("fwd");
+    let mut store = Store::open(&dir).unwrap();
     let mut kernel = Kernel::boot(1_000_000);
     let root = kernel.root();
     let page = kernel.create_page(root, 0, 1).unwrap();
@@ -257,11 +265,12 @@ fn forwarder_disable_removes_authority_but_not_the_stored_target() {
         .unwrap();
     kernel.store_key(root, 5, 0, 3).unwrap();
     assert!(kernel.reachable_from(agent).unwrap().contains(&page));
-    kernel.disable_forwarder(root, 3).unwrap();
+    kernel.disable_forwarder(root, 3, &mut store).unwrap();
     assert_eq!(
         kernel.read_page(agent, 0, 0, 1).unwrap_err(),
         Error::Revoked
     );
     assert!(kernel.holders_of(page).contains(&forwarder));
     assert!(!kernel.reachable_from(agent).unwrap().contains(&page));
+    let _ = fs::remove_dir_all(&dir);
 }

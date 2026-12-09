@@ -108,6 +108,9 @@ impl<'a> Reader<'a> {
 /// Magic at the start of `JOURNAL.log`. Unknown values are rejected.
 pub(crate) const JOURNAL_MAGIC: &[u8] = b"JRN1";
 
+/// Magic at the start of `auth.log`. Same framing rules as the journal.
+pub(crate) const AUTH_MAGIC: &[u8] = b"AUT1";
+
 const FRAME_MARKER: [u8; 2] = [0xFF, 0xFE];
 
 /// A framed journal record.
@@ -150,6 +153,14 @@ pub(crate) struct JournalScan {
 }
 
 pub(crate) fn scan_journal(bytes: &[u8]) -> Result<JournalScan> {
+    scan_framed(bytes, JOURNAL_MAGIC)
+}
+
+pub(crate) fn scan_auth(bytes: &[u8]) -> Result<JournalScan> {
+    scan_framed(bytes, AUTH_MAGIC)
+}
+
+fn scan_framed(bytes: &[u8], magic: &[u8]) -> Result<JournalScan> {
     if bytes.is_empty() {
         return Ok(JournalScan {
             frames: Vec::new(),
@@ -164,11 +175,11 @@ pub(crate) fn scan_journal(bytes: &[u8]) -> Result<JournalScan> {
             ignored_tail: bytes.len() as u64,
         });
     }
-    if bytes.len() < JOURNAL_MAGIC.len() || &bytes[..JOURNAL_MAGIC.len()] != JOURNAL_MAGIC {
+    if bytes.len() < magic.len() || &bytes[..magic.len()] != magic {
         return Err(Error::UnknownJournalFormat);
     }
     let mut frames = Vec::new();
-    let mut at = JOURNAL_MAGIC.len();
+    let mut at = magic.len();
     while at < bytes.len() {
         if bytes[at..].iter().all(|byte| *byte == 0) {
             return Ok(JournalScan {
