@@ -62,6 +62,9 @@ pub fn run(dir: &Path, log: &mut dyn Write) -> Result<()> {
             meter_slot: Some(4),
             start_slot: 5,
             slots_slot: 6,
+            recv_start: 1,
+            recv_len: 0,
+            recv_overwrite: false,
         },
     )?;
     say(log, format!("agent {agent}"))?;
@@ -120,6 +123,9 @@ pub fn run(dir: &Path, log: &mut dyn Write) -> Result<()> {
             meter_slot: None,
             start_slot: 12,
             slots_slot: 13,
+            recv_start: 1,
+            recv_len: 0,
+            recv_overwrite: false,
         },
     )?;
     kernel.store_key(root, 6, 3, 12)?;

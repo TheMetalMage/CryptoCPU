@@ -21,6 +21,9 @@ fn proc(
         meter_slot,
         start_slot,
         slots_slot,
+        recv_start: 1,
+        recv_len: 0,
+        recv_overwrite: false,
     }
 }
 

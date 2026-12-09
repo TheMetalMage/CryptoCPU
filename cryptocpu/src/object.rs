@@ -69,6 +69,12 @@ pub(crate) struct Process {
     pub program: u32,
     pub meter: Option<Oid>,
     pub next_resume: u64,
+    /// First slot of the range that may receive passed keys. Never 0.
+    pub recv_start: u8,
+    /// Number of passed keys accepted. Zero until the process opts in.
+    pub recv_len: u8,
+    /// When false, an occupied slot in the receive range rejects delivery.
+    pub recv_overwrite: bool,
     pub call: Option<CallFrame>,
 }
 
