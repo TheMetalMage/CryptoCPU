@@ -23,7 +23,6 @@ fn proc(
         slots_slot,
         recv_start: 1,
         recv_len: 0,
-        recv_overwrite: false,
     }
 }
 

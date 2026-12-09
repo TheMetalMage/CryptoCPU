@@ -30,12 +30,10 @@ pub struct NewProcess {
     pub recv_start: u8,
     /// How many passed keys this process accepts. Zero accepts none.
     pub recv_len: u8,
-    /// When false, delivery fails if a slot in the receive range is occupied.
-    pub recv_overwrite: bool,
 }
 
 /// Image codec version. Process records include the receive range.
-const IMAGE_VERSION: u32 = 2;
+const IMAGE_VERSION: u32 = 3;
 
 const MAX_JOURNAL_PAYLOAD: usize = 64 * 1024;
 
@@ -90,7 +88,6 @@ impl Kernel {
                 next_resume: 1,
                 recv_start: 1,
                 recv_len: 0,
-                recv_overwrite: false,
                 call: None,
             }),
         );
@@ -288,7 +285,6 @@ impl Kernel {
                 next_resume: 1,
                 recv_start: spec.recv_start,
                 recv_len: spec.recv_len,
-                recv_overwrite: spec.recv_overwrite,
                 call: None,
             })
         }) {
@@ -902,9 +898,10 @@ impl Kernel {
                 })
             }
         };
+        let callee = key.oid;
         let passed = self.collect_pass(actor, pass)?;
         // Reject a bad delivery before opening a call frame or running the program.
-        self.check_deposit(key.oid, wants_reply, &passed)?;
+        self.check_deposit(callee, wants_reply, &passed)?;
         let resume = if wants_reply {
             let (nonce, alloc) = self.begin_call(actor)?;
             Some(Key {
@@ -916,27 +913,89 @@ impl Kernel {
         } else {
             None
         };
-        if let Err(err) = self.deposit(key.oid, resume, &passed) {
-            if wants_reply {
-                self.abort_call(actor);
-            }
+        if let Err(err) = self.deposit(callee, resume, &passed) {
+            self.reclaim_delivery(callee, actor, resume.as_ref(), &passed, wants_reply);
             return Err(err);
         }
         let Some(program) = self.programs.get(&program_id).copied() else {
-            if wants_reply {
-                self.abort_call(actor);
-            }
+            self.reclaim_delivery(callee, actor, resume.as_ref(), &passed, wants_reply);
             return Err(Error::ProgramMissing(program_id));
         };
-        let ran = program(self, key.oid, badge, message);
+        let ran = program(self, callee, badge, message);
+        self.clear_inbox(callee, &passed);
         if !wants_reply {
             return ran.map(|_| Vec::new());
         }
         match ran {
-            Ok(()) => self.take_reply(actor),
+            Ok(()) => {
+                let reply = self.take_reply(actor);
+                if matches!(reply, Err(Error::NoReply)) {
+                    if let Some(resume) = resume.as_ref() {
+                        self.clear_delivered_resume(callee, resume);
+                    }
+                }
+                reply
+            }
             Err(err) => {
                 self.abort_call(actor);
+                if let Some(resume) = resume.as_ref() {
+                    self.clear_delivered_resume(callee, resume);
+                }
                 Err(err)
+            }
+        }
+    }
+
+    /// Drops a resume key and any inbox keys left by a delivery that did not finish.
+    fn reclaim_delivery(
+        &mut self,
+        callee: Oid,
+        caller: Oid,
+        resume: Option<&Key>,
+        passed: &[Key],
+        abort_frame: bool,
+    ) {
+        if abort_frame {
+            self.abort_call(caller);
+        }
+        if let Some(resume) = resume {
+            self.clear_delivered_resume(callee, resume);
+        }
+        self.clear_inbox(callee, passed);
+    }
+
+    /// Clears slot 0 when it still holds this call's resume key.
+    ///
+    /// A nested call must not remove a different caller's resume, so the key's
+    /// caller and nonce both have to match.
+    fn clear_delivered_resume(&mut self, callee: Oid, resume: &Key) {
+        let Ok(slots) = self.slots_of(callee) else {
+            return;
+        };
+        let Ok(Some(current)) = self.node_slot(slots, 0) else {
+            return;
+        };
+        if current == *resume {
+            let _ = self.set_slot(callee, 0, None);
+        }
+    }
+
+    /// Drops keys this invocation delivered that the callee did not move away.
+    fn clear_inbox(&mut self, callee: Oid, delivered: &[Key]) {
+        let Ok((start, len)) = self.receive_spec(callee) else {
+            return;
+        };
+        let Ok(slots) = self.slots_of(callee) else {
+            return;
+        };
+        let base = usize::from(start);
+        let count = usize::from(len);
+        for index in base..base + count {
+            let Ok(Some(key)) = self.node_slot(slots, index) else {
+                continue;
+            };
+            if delivered.contains(&key) {
+                let _ = self.set_slot(callee, index, None);
             }
         }
     }
@@ -960,10 +1019,10 @@ impl Kernel {
     ///
     /// Slot 0 is reserved for the resume key and is written only by `call`.
     /// Passed keys land only in the callee's receive range. Too many keys is
-    /// `Bounds`. An occupied slot in that range is `SlotOccupied` unless the
-    /// callee set `recv_overwrite`.
+    /// `Bounds`. An occupied slot in that range is `SlotOccupied`. The kernel
+    /// clears delivered keys after the program returns, so the range is an inbox.
     fn check_deposit(&self, callee: Oid, wants_resume: bool, passed: &[Key]) -> Result<()> {
-        let (recv_start, recv_len, recv_overwrite) = self.receive_spec(callee)?;
+        let (recv_start, recv_len) = self.receive_spec(callee)?;
         if passed.len() > usize::from(recv_len) {
             return Err(Error::Bounds);
         }
@@ -971,22 +1030,18 @@ impl Kernel {
         if wants_resume && self.node_slot(slots, 0)?.is_some() {
             return Err(Error::SlotOccupied);
         }
-        if !recv_overwrite {
-            let base = usize::from(recv_start);
-            for offset in 0..passed.len() {
-                if self.node_slot(slots, base + offset)?.is_some() {
-                    return Err(Error::SlotOccupied);
-                }
+        let base = usize::from(recv_start);
+        for offset in 0..passed.len() {
+            if self.node_slot(slots, base + offset)?.is_some() {
+                return Err(Error::SlotOccupied);
             }
         }
         Ok(())
     }
 
-    fn receive_spec(&self, callee: Oid) -> Result<(u8, u8, bool)> {
+    fn receive_spec(&self, callee: Oid) -> Result<(u8, u8)> {
         match self.objects.get(&callee) {
-            Some(Object::Process(proc)) => {
-                Ok((proc.recv_start, proc.recv_len, proc.recv_overwrite))
-            }
+            Some(Object::Process(proc)) => Ok((proc.recv_start, proc.recv_len)),
             Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
             Some(_) => Err(Error::WrongType {
                 expected: "process",
@@ -1000,7 +1055,7 @@ impl Kernel {
     /// On failure no further slot is written. The caller aborts an open call frame.
     fn deposit(&mut self, callee: Oid, resume: Option<Key>, passed: &[Key]) -> Result<()> {
         self.check_deposit(callee, resume.is_some(), passed)?;
-        let (recv_start, _, _) = self.receive_spec(callee)?;
+        let (recv_start, _) = self.receive_spec(callee)?;
         if let Some(resume) = resume {
             self.set_slot(callee, 0, Some(resume))?;
         }
@@ -1567,7 +1622,6 @@ fn write_object(w: &mut Writer, object: &Object) {
             w.u64(proc.next_resume);
             w.u8(proc.recv_start);
             w.u8(proc.recv_len);
-            w.u8(u8::from(proc.recv_overwrite));
             match &proc.call {
                 None => w.u8(0),
                 Some(call) => {
@@ -1681,7 +1735,8 @@ fn read_object(r: &mut Reader<'_>) -> Result<Object> {
             let next_resume = r.u64()?;
             let recv_start = r.u8()?;
             let recv_len = r.u8()?;
-            let recv_overwrite = r.u8()? == 1;
+            check_receive_range(recv_start, recv_len)
+                .map_err(|_| Error::CheckpointCorrupt("bad receive range"))?;
             let call = if r.u8()? == 1 {
                 let nonce = r.u64()?;
                 let consumed = r.u8()? == 1;
@@ -1707,7 +1762,6 @@ fn read_object(r: &mut Reader<'_>) -> Result<Object> {
                 next_resume,
                 recv_start,
                 recv_len,
-                recv_overwrite,
                 call,
             }))
         }
@@ -1910,7 +1964,6 @@ mod tests {
                     slots_slot: 2,
                     recv_start: 1,
                     recv_len: 0,
-                    recv_overwrite: false,
                 },
             )
             .unwrap();
@@ -1944,7 +1997,6 @@ mod tests {
                     slots_slot: 2,
                     recv_start: 1,
                     recv_len: 0,
-                    recv_overwrite: false,
                 },
             )
             .unwrap();
