@@ -3878,16 +3878,13 @@ fn c6_revocation_is_undone_by_recovery() {
 fn frame_starts(bytes: &[u8]) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut at = 0;
-    while bytes.len().saturating_sub(at) >= 8 {
-        let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-        let Some(frame_end) = at.checked_add(4 + len).and_then(|end| end.checked_add(4)) else {
-            break;
-        };
-        if frame_end > bytes.len() {
-            break;
+    while at + 1 < bytes.len() {
+        if bytes[at] == 0xFF && bytes[at + 1] == 0xFE {
+            starts.push(at);
+            at += 2;
+        } else {
+            at += 1;
         }
-        starts.push(at);
-        at = frame_end;
     }
     starts
 }
@@ -3907,17 +3904,23 @@ fn c8_torn_journal_tail_keeps_earlier_records() {
     let starts = frame_starts(&bytes);
     assert_eq!(starts.len(), 3, "expected three complete frames");
     let last = *starts.last().unwrap();
+    // A torn final frame stays recoverable. `ignored_tail` is the new part of
+    // the report: the byte length of that unfinished suffix, which used to be
+    // invisible on a successful `recover`.
     for at in last..bytes.len() {
         fs::write(tmp.0.join("JOURNAL.log"), &bytes[..at]).unwrap();
-        let restored = Kernel::recover(&store).unwrap();
+        let (restored, report) = Kernel::recover_with_report(&store).unwrap();
         assert_eq!(
             restored.journal_notes(root, 1).unwrap(),
             vec![b"one".to_vec(), b"two".to_vec()],
             "truncate at {at}"
         );
+        assert!(report.dropped_journal.is_none(), "truncate at {at}");
+        assert_eq!(report.ignored_tail, (at - last) as u64, "truncate at {at}");
     }
     fs::write(tmp.0.join("JOURNAL.log"), &bytes).unwrap();
-    let restored = Kernel::recover(&store).unwrap();
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(report.ignored_tail, 0);
     assert_eq!(
         restored.journal_notes(root, 1).unwrap(),
         vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]
@@ -3967,7 +3970,164 @@ fn c9_mid_journal_corruption_drops_later_records() {
     fs::write(&path, &bytes).unwrap();
     let (restored, report) = Kernel::recover_with_report(&store).unwrap();
     assert!(report.dropped_journal.is_none());
+    assert_eq!(report.ignored_tail, 0);
     assert_eq!(restored.journal_notes(root, 1).unwrap().len(), 3);
+}
+
+fn old_style_frame(payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    body.extend_from_slice(payload);
+    let sum = crate::ser::crc32(&body);
+    body.extend_from_slice(&sum.to_le_bytes());
+    body
+}
+
+fn journal_ready(label: &str) -> (TmpDir, Store, Kernel, Oid) {
+    let tmp = TmpDir::new(label);
+    let mut store = Store::open(&tmp.0).unwrap();
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.create_journal(root, 0, 1).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    (tmp, store, kernel, root)
+}
+
+#[test]
+fn torn_tail_ignores_an_embedded_old_frame() {
+    let (tmp, mut store, mut kernel, root) = journal_ready("embedded");
+    kernel.journal_note(root, 1, b"one", &mut store).unwrap();
+    kernel.journal_note(root, 1, b"two", &mut store).unwrap();
+    let mut payload = old_style_frame(b"hidden");
+    payload.extend_from_slice(&[0xFF, 0xFE, 0x11, 0x22, 0x33, 0x44]);
+    kernel.journal_note(root, 1, &payload, &mut store).unwrap();
+    let path = tmp.0.join("JOURNAL.log");
+    let bytes = fs::read(&path).unwrap();
+    let starts = frame_starts(&bytes);
+    assert_eq!(starts.len(), 3);
+    let last = starts[2];
+    for at in last..bytes.len() {
+        fs::write(&path, &bytes[..at]).unwrap();
+        let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+        assert_eq!(
+            restored.journal_notes(root, 1).unwrap(),
+            vec![b"one".to_vec(), b"two".to_vec()],
+            "tear at {at}"
+        );
+        assert!(report.dropped_journal.is_none(), "tear at {at}");
+        assert_eq!(report.ignored_tail, (at - last) as u64, "tear at {at}");
+    }
+}
+
+#[test]
+fn journal_payloads_with_markers_round_trip() {
+    let (_tmp, mut store, mut kernel, root) = journal_ready("stuff");
+    let long = vec![0xFFu8; 64];
+    let payloads = [
+        vec![0xFF],
+        vec![0xFF, 0xFE],
+        long.clone(),
+        b"\xff\xfe\xff\xff\xfe".to_vec(),
+    ];
+    for payload in &payloads {
+        kernel.journal_note(root, 1, payload, &mut store).unwrap();
+    }
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(report.ignored_tail, 0);
+    assert!(report.dropped_journal.is_none());
+    assert_eq!(restored.journal_notes(root, 1).unwrap(), payloads);
+}
+
+#[test]
+fn flipped_last_frame_payload_is_corrupt() {
+    let (tmp, mut store, mut kernel, root) = journal_ready("bad-crc");
+    kernel.journal_note(root, 1, b"one", &mut store).unwrap();
+    kernel.journal_note(root, 1, b"two", &mut store).unwrap();
+    kernel
+        .journal_note(root, 1, b"payload-byte", &mut store)
+        .unwrap();
+    let path = tmp.0.join("JOURNAL.log");
+    let bytes = fs::read(&path).unwrap();
+    let last = *frame_starts(&bytes).last().unwrap();
+    let mut flipped = bytes.clone();
+    flipped[last + 2 + 4] ^= 0xff;
+    fs::write(&path, &flipped).unwrap();
+    match Kernel::recover(&store) {
+        Err(Error::JournalCorrupt { offset }) => assert_eq!(offset, last as u64),
+        Err(err) => panic!("{err}"),
+        Ok(_) => panic!("a bad CRC on the last frame was dropped silently"),
+    }
+    let (restored, report) = Kernel::recover_lossy(&store).unwrap();
+    let dropped = report
+        .dropped_journal
+        .expect("lossy report names the range");
+    assert_eq!(dropped.start, last as u64);
+    assert_eq!(dropped.end, flipped.len() as u64);
+    assert_eq!(report.ignored_tail, 0);
+    assert_eq!(
+        restored.journal_notes(root, 1).unwrap(),
+        vec![b"one".to_vec(), b"two".to_vec()]
+    );
+}
+
+#[test]
+fn zero_filled_journal_tail_is_reported() {
+    let (tmp, mut store, mut kernel, root) = journal_ready("zeros");
+    kernel.journal_note(root, 1, b"one", &mut store).unwrap();
+    kernel.journal_note(root, 1, b"two", &mut store).unwrap();
+    let path = tmp.0.join("JOURNAL.log");
+    let bytes = fs::read(&path).unwrap();
+    for n in 1..=64 {
+        let mut padded = bytes.clone();
+        padded.extend(std::iter::repeat(0).take(n));
+        fs::write(&path, &padded).unwrap();
+        let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+        assert_eq!(
+            restored.journal_notes(root, 1).unwrap(),
+            vec![b"one".to_vec(), b"two".to_vec()]
+        );
+        assert!(report.dropped_journal.is_none());
+        assert_eq!(report.ignored_tail, n as u64);
+    }
+}
+
+fn hostile_journal_payload() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        prop::collection::vec(any::<u8>(), 0..36),
+        prop::collection::vec(Just(0xFFu8), 1..20),
+        any::<[u8; 4]>().prop_map(|bytes| {
+            let mut payload = old_style_frame(&bytes);
+            payload.extend_from_slice(&[0xFF, 0xFE, 0xFF, 0x00, 0xFF]);
+            payload
+        }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(io_config())]
+    #[test]
+    fn torn_journal_frame_is_not_mid_log_corruption(payload in hostile_journal_payload()) {
+        let (tmp, mut store, mut kernel, root) = journal_ready("prop-tear");
+        kernel.journal_note(root, 1, b"one", &mut store).unwrap();
+        kernel.journal_note(root, 1, b"two", &mut store).unwrap();
+        kernel.journal_note(root, 1, &payload, &mut store).unwrap();
+        let path = tmp.0.join("JOURNAL.log");
+        let bytes = fs::read(&path).unwrap();
+        let last = *frame_starts(&bytes).last().unwrap();
+        for at in last..bytes.len() {
+            fs::write(&path, &bytes[..at]).unwrap();
+            match Kernel::recover_with_report(&store) {
+                Ok((restored, report)) => {
+                    prop_assert!(report.dropped_journal.is_none());
+                    prop_assert_eq!(
+                        restored.journal_notes(root, 1).unwrap(),
+                        vec![b"one".to_vec(), b"two".to_vec()]
+                    );
+                }
+                Err(err) => prop_assert!(false, "tear at {at}: {err}"),
+            }
+        }
+    }
 }
 
 /// T19: appending to a journal that is not in a checkpoint fails closed.

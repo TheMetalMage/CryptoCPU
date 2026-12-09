@@ -49,13 +49,20 @@ pub struct OrphanRecord {
 
 /// What recovery used, and what it refused.
 ///
-/// `dropped_journal` is set only for a lossy recovery. A clean recovery,
-/// including one that ignored a torn journal tail, leaves it empty.
+/// `dropped_journal` is set for a lossy recovery or, when `recover` is used,
+/// the same range is returned as [`Error::JournalCorrupt`].
+///
+/// `ignored_tail` is the number of trailing bytes skipped as a torn or
+/// zero-filled suffix. A report with `dropped_journal == None` and
+/// `ignored_tail == 0` applied the whole journal. A torn tail is not an error,
+/// but it is not a silent success: the length is here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub generation: u64,
     pub newer_rejected: Vec<RejectedFile>,
     pub dropped_journal: Option<DroppedBytes>,
+    /// Bytes at the end of the journal that were not a finished frame.
+    pub ignored_tail: u64,
     pub orphan_records: Vec<OrphanRecord>,
 }
 
@@ -845,7 +852,7 @@ impl Kernel {
             kernel.next_generation = disk_next;
         }
         let journal = store.read_journal()?;
-        let scan = ser::scan_journal(&journal);
+        let scan = ser::scan_journal(&journal)?;
         let mut orphans = Vec::new();
         for (offset, payload) in &scan.frames {
             match kernel.replay_record(payload) {
@@ -863,6 +870,7 @@ impl Kernel {
                             start: *offset as u64,
                             end: journal.len() as u64,
                         }),
+                        scan.ignored_tail,
                         lossy,
                     );
                 }
@@ -878,6 +886,7 @@ impl Kernel {
             loaded.newer_rejected,
             orphans,
             dropped,
+            scan.ignored_tail,
             lossy,
         )
     }
@@ -1618,6 +1627,7 @@ fn finish_journal(
     newer_rejected: Vec<RejectedFile>,
     orphan_records: Vec<OrphanRecord>,
     dropped: Option<DroppedBytes>,
+    ignored_tail: u64,
     lossy: bool,
 ) -> Result<(Kernel, RecoveryReport)> {
     if let Some(dropped) = dropped.as_ref() {
@@ -1633,6 +1643,7 @@ fn finish_journal(
             generation,
             newer_rejected,
             dropped_journal: dropped,
+            ignored_tail,
             orphan_records,
         },
     ))

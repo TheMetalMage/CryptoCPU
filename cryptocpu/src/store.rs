@@ -194,11 +194,16 @@ impl Store {
 
     pub(crate) fn append_journal(&mut self, payload: &[u8]) -> Result<()> {
         let path = self.dir.join("JOURNAL.log");
+        let existing = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(error::io)?;
+        if existing == 0 {
+            file.write_all(crate::ser::JOURNAL_MAGIC)
+                .map_err(error::io)?;
+        }
         file.write_all(payload).map_err(error::io)?;
         file.sync_all().map_err(error::io)?;
         sync_dir(&self.dir)?;
