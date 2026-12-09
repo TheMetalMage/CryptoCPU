@@ -24,6 +24,8 @@ pub enum FaultPoint {
     AfterCommitRename,
     /// The generation file is left truncated to `at` bytes and is not published.
     TruncateGeneration { at: usize },
+    /// `COMMIT` is durable, then retention returns an error.
+    RetentionFails,
 }
 
 /// One image recovery refused before it found a usable generation.
@@ -43,6 +45,7 @@ pub struct RejectedFile {
 pub struct Store {
     dir: PathBuf,
     fault: Option<FaultPoint>,
+    retention_warning: Option<String>,
 }
 
 pub(crate) struct LoadedCheckpoint {
@@ -55,7 +58,19 @@ impl Store {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(error::io)?;
-        Ok(Self { dir, fault: None })
+        Ok(Self {
+            dir,
+            fault: None,
+            retention_warning: None,
+        })
+    }
+
+    /// Returns a retention error recorded after a commit that already succeeded.
+    ///
+    /// The warning is taken once. `None` means retention has not failed since
+    /// the last call.
+    pub fn take_retention_warning(&mut self) -> Option<String> {
+        self.retention_warning.take()
     }
 
     pub fn inject_fault(&mut self, fault: FaultPoint) {
@@ -95,7 +110,9 @@ impl Store {
             return Err(Error::FaultInjected);
         }
         sync_dir(&self.dir)?;
-        self.retain(generation)?;
+        if let Err(err) = self.retain(generation) {
+            self.retention_warning = Some(err.to_string());
+        }
         Ok(())
     }
 
@@ -194,11 +211,16 @@ impl Store {
 
     pub(crate) fn append_journal(&mut self, payload: &[u8]) -> Result<()> {
         let path = self.dir.join("JOURNAL.log");
+        let existing = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(error::io)?;
+        if existing == 0 {
+            file.write_all(crate::ser::JOURNAL_MAGIC)
+                .map_err(error::io)?;
+        }
         file.write_all(payload).map_err(error::io)?;
         file.sync_all().map_err(error::io)?;
         sync_dir(&self.dir)?;
@@ -251,7 +273,13 @@ impl Store {
     /// Deletes generation files outside the retained set, and stray partials.
     ///
     /// Called only after `COMMIT` and its directory sync have succeeded.
-    fn retain(&self, committed: u64) -> Result<()> {
+    ///
+    /// A failure here does not undo the commit. The caller records it.
+    fn retain(&mut self, committed: u64) -> Result<()> {
+        if self.fault == Some(FaultPoint::RetentionFails) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
+        }
         let mut files = self.generation_files()?;
         files.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         let mut keep = std::collections::BTreeSet::new();

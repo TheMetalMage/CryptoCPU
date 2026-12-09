@@ -105,63 +105,193 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Length-prefixed frame with a CRC.
+/// Magic at the start of `JOURNAL.log`. Unknown values are rejected.
+pub(crate) const JOURNAL_MAGIC: &[u8] = b"JRN1";
+
+const FRAME_MARKER: [u8; 2] = [0xFF, 0xFE];
+
+/// A framed journal record.
+///
+/// The on-disk body is `len || payload || crc`, with every `0xFF` written as
+/// `0xFF 0x00`. The CRC covers the unstuffed length and payload. `0xFF 0xFE`
+/// is the frame marker and cannot occur inside a stuffed body.
 pub(crate) fn frame(payload: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(4 + payload.len());
-    body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    body.extend_from_slice(payload);
-    let sum = crc32(&body);
-    body.extend_from_slice(&sum.to_le_bytes());
-    body
+    let mut raw = Vec::with_capacity(4 + payload.len() + 4);
+    raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    raw.extend_from_slice(payload);
+    let sum = crc32(&raw);
+    raw.extend_from_slice(&sum.to_le_bytes());
+    let mut out = Vec::with_capacity(2 + raw.len() + raw.len() / 8);
+    out.extend_from_slice(&FRAME_MARKER);
+    stuff(&raw, &mut out);
+    out
 }
 
-/// A journal scan. `dropped` is set only when a bad frame is followed by a
-/// later valid frame. A short or bad final frame leaves `dropped` empty.
+fn stuff(raw: &[u8], out: &mut Vec<u8>) {
+    for &byte in raw {
+        if byte == 0xFF {
+            out.push(0xFF);
+            out.push(0x00);
+        } else {
+            out.push(byte);
+        }
+    }
+}
+
+/// A journal scan.
+///
+/// `dropped` is mid-log corruption, or a complete final frame whose CRC fails.
+/// `ignored_tail` is a torn or zero-filled suffix. A fully clean log has
+/// neither.
 pub(crate) struct JournalScan {
     pub frames: Vec<(usize, Vec<u8>)>,
     pub dropped: Option<(usize, usize)>,
+    pub ignored_tail: u64,
 }
 
-pub(crate) fn scan_journal(bytes: &[u8]) -> JournalScan {
-    let mut frames = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        if let Some((next, payload)) = valid_frame(bytes, at) {
-            frames.push((at, payload));
-            at = next;
-            continue;
-        }
-        let later = (at + 1..bytes.len()).any(|pos| valid_frame(bytes, pos).is_some());
-        if later {
-            return JournalScan {
-                frames,
-                dropped: Some((at, bytes.len())),
-            };
-        }
-        break;
+pub(crate) fn scan_journal(bytes: &[u8]) -> Result<JournalScan> {
+    if bytes.is_empty() {
+        return Ok(JournalScan {
+            frames: Vec::new(),
+            dropped: None,
+            ignored_tail: 0,
+        });
     }
-    JournalScan {
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Ok(JournalScan {
+            frames: Vec::new(),
+            dropped: None,
+            ignored_tail: bytes.len() as u64,
+        });
+    }
+    if bytes.len() < JOURNAL_MAGIC.len() || &bytes[..JOURNAL_MAGIC.len()] != JOURNAL_MAGIC {
+        return Err(Error::UnknownJournalFormat);
+    }
+    let mut frames = Vec::new();
+    let mut at = JOURNAL_MAGIC.len();
+    while at < bytes.len() {
+        if bytes[at..].iter().all(|byte| *byte == 0) {
+            return Ok(JournalScan {
+                frames,
+                dropped: None,
+                ignored_tail: (bytes.len() - at) as u64,
+            });
+        }
+        if !is_marker(bytes, at) {
+            if later_valid_frame(bytes, at + 1).is_some() {
+                return Ok(corrupt(frames, at, bytes.len()));
+            }
+            return Ok(JournalScan {
+                frames,
+                dropped: None,
+                ignored_tail: (bytes.len() - at) as u64,
+            });
+        }
+        match read_frame(bytes, at) {
+            FrameRead::Valid { next, payload } => {
+                frames.push((at, payload));
+                at = next;
+            }
+            FrameRead::Incomplete => {
+                return Ok(JournalScan {
+                    frames,
+                    dropped: None,
+                    ignored_tail: (bytes.len() - at) as u64,
+                });
+            }
+            FrameRead::Bad => return Ok(corrupt(frames, at, bytes.len())),
+        }
+    }
+    Ok(JournalScan {
         frames,
         dropped: None,
+        ignored_tail: 0,
+    })
+}
+
+fn corrupt(frames: Vec<(usize, Vec<u8>)>, start: usize, end: usize) -> JournalScan {
+    JournalScan {
+        frames,
+        dropped: Some((start, end)),
+        ignored_tail: 0,
     }
 }
 
-fn valid_frame(bytes: &[u8], at: usize) -> Option<(usize, Vec<u8>)> {
-    if bytes.len().saturating_sub(at) < 8 {
-        return None;
+enum FrameRead {
+    Valid {
+        next: usize,
+        payload: Vec<u8>,
+    },
+    /// The frame runs past the end of the file.
+    Incomplete,
+    /// A complete frame with a bad CRC, or a marker / illegal byte before the
+    /// frame finished.
+    Bad,
+}
+
+fn is_marker(bytes: &[u8], at: usize) -> bool {
+    at + 1 < bytes.len() && bytes[at] == FRAME_MARKER[0] && bytes[at + 1] == FRAME_MARKER[1]
+}
+
+fn later_valid_frame(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    while at + 1 < bytes.len() {
+        if is_marker(bytes, at) {
+            if let FrameRead::Valid { .. } = read_frame(bytes, at) {
+                return Some(at);
+            }
+        }
+        at += 1;
     }
-    let len = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")) as usize;
-    let body_end = at.checked_add(4 + len)?;
-    let frame_end = body_end.checked_add(4)?;
-    if frame_end > bytes.len() {
-        return None;
+    None
+}
+
+fn read_frame(bytes: &[u8], at: usize) -> FrameRead {
+    if !is_marker(bytes, at) {
+        return FrameRead::Incomplete;
     }
-    let body = &bytes[at..body_end];
-    let sum = u32::from_le_bytes(bytes[body_end..frame_end].try_into().expect("4 bytes"));
-    if crc32(body) != sum {
-        return None;
+    let mut raw = Vec::new();
+    let mut index = at + 2;
+    let mut need: Option<usize> = None;
+    while index < bytes.len() {
+        if bytes[index] == 0xFF {
+            if index + 1 >= bytes.len() {
+                return FrameRead::Incomplete;
+            }
+            match bytes[index + 1] {
+                0x00 => {
+                    raw.push(0xFF);
+                    index += 2;
+                }
+                0xFE => return FrameRead::Bad,
+                _ => return FrameRead::Bad,
+            }
+        } else {
+            raw.push(bytes[index]);
+            index += 1;
+        }
+        if need.is_none() && raw.len() >= 4 {
+            let payload_len = u32::from_le_bytes(raw[0..4].try_into().expect("4 bytes")) as usize;
+            match payload_len.checked_add(8) {
+                Some(total) => need = Some(total),
+                None => return FrameRead::Bad,
+            }
+        }
+        if let Some(total) = need {
+            if raw.len() >= total {
+                let body = &raw[..total - 4];
+                let sum = u32::from_le_bytes(raw[total - 4..total].try_into().expect("4 bytes"));
+                if crc32(body) != sum {
+                    return FrameRead::Bad;
+                }
+                return FrameRead::Valid {
+                    next: index,
+                    payload: body[4..].to_vec(),
+                };
+            }
+        }
     }
-    Some((frame_end, body[4..].to_vec()))
+    FrameRead::Incomplete
 }
 
 #[cfg(test)]
@@ -175,11 +305,12 @@ mod tests {
 
     #[test]
     fn torn_frame_keeps_the_prefix() {
-        let good = frame(b"keep");
-        let mut bytes = good.clone();
+        let mut bytes = JOURNAL_MAGIC.to_vec();
+        bytes.extend_from_slice(&frame(b"keep"));
         bytes.extend_from_slice(&[1, 2, 3]);
-        let scan = scan_journal(&bytes);
+        let scan = scan_journal(&bytes).unwrap();
         assert!(scan.dropped.is_none());
+        assert_eq!(scan.ignored_tail, 3);
         assert_eq!(scan.frames.len(), 1);
         assert_eq!(scan.frames[0].1, b"keep");
     }

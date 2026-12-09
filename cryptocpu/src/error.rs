@@ -38,6 +38,8 @@ pub enum Error {
     JournalCorrupt {
         offset: u64,
     },
+    /// `JOURNAL.log` does not start with the phase 0 journal magic.
+    UnknownJournalFormat,
     /// The journal object is not in a committed checkpoint yet.
     ///
     /// Create the journal, checkpoint, then append. A record for an object the
@@ -77,6 +79,7 @@ impl fmt::Display for Error {
             Error::JournalCorrupt { offset } => {
                 write!(f, "journal corrupt at offset {offset}")
             }
+            Error::UnknownJournalFormat => write!(f, "unknown journal format"),
             Error::NotYetDurable => {
                 write!(f, "journal object is not in a committed checkpoint yet")
             }
