@@ -11,7 +11,7 @@ use crate::object::{
 };
 use crate::oid::Oid;
 use crate::ser::{self, Reader, Writer};
-use crate::store::Store;
+use crate::store::{RejectedFile, Store};
 
 /// Guest program. Phase 0 programs are host functions, not a machine-independent
 /// instruction set. The `Oid` is the simulated current domain. The `u64` is the
@@ -32,6 +32,33 @@ pub struct NewProcess {
     pub recv_len: u8,
 }
 
+/// Bytes of the journal that recovery did not apply because a frame was corrupt
+/// and a later frame was still valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedBytes {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// A journal record whose object was not in the restored checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrphanRecord {
+    pub seq: u64,
+    pub journal: Oid,
+}
+
+/// What recovery used, and what it refused.
+///
+/// `dropped_journal` is set only for a lossy recovery. A clean recovery,
+/// including one that ignored a torn journal tail, leaves it empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryReport {
+    pub generation: u64,
+    pub newer_rejected: Vec<RejectedFile>,
+    pub dropped_journal: Option<DroppedBytes>,
+    pub orphan_records: Vec<OrphanRecord>,
+}
+
 /// Image codec version. Process records include the receive range.
 const IMAGE_VERSION: u32 = 3;
 
@@ -46,6 +73,11 @@ pub struct Kernel {
     next_oid: u128,
     next_brand: u64,
     committed_generation: u64,
+    /// Next generation number to assign. Never reused, including after a
+    /// checkpoint that fails once `COMMIT` has been renamed.
+    next_generation: u64,
+    /// Journal objects present in the last successful checkpoint.
+    durable_journals: BTreeSet<Oid>,
     journal_seq: u64,
     root: Oid,
     programs: BTreeMap<u32, Program>,
@@ -59,6 +91,8 @@ impl Kernel {
             next_oid: 1,
             next_brand: 1,
             committed_generation: 0,
+            next_generation: 1,
+            durable_journals: BTreeSet::new(),
             journal_seq: 0,
             root: Oid(0),
             programs: BTreeMap::new(),
@@ -101,6 +135,14 @@ impl Kernel {
 
     pub fn committed_generation(&self) -> u64 {
         self.committed_generation
+    }
+
+    /// Generation number the next checkpoint will use.
+    ///
+    /// This advances before the commit is attempted, so a retry does not rewrite
+    /// a file `COMMIT` already names.
+    pub fn next_generation(&self) -> u64 {
+        self.next_generation
     }
 
     pub fn register_program(&mut self, id: u32, program: Program) {
@@ -671,6 +713,11 @@ impl Kernel {
         Ok(())
     }
 
+    /// Appends a note.
+    ///
+    /// The journal object must already be in a committed checkpoint. Create the
+    /// journal, checkpoint, then append. Otherwise this returns
+    /// [`Error::NotYetDurable`] and writes nothing.
     pub fn journal_note(
         &mut self,
         actor: Oid,
@@ -681,6 +728,8 @@ impl Kernel {
         self.append_journal(actor, slot, 1, 0, payload, store)
     }
 
+    /// Appends an intent record. See [`journal_note`](Self::journal_note) for the
+    /// checkpoint requirement.
     pub fn journal_intent(
         &mut self,
         actor: Oid,
@@ -692,6 +741,8 @@ impl Kernel {
         self.append_journal(actor, slot, 2, token, payload, store)
     }
 
+    /// Appends an intent completion. See [`journal_note`](Self::journal_note) for
+    /// the checkpoint requirement.
     pub fn journal_complete(
         &mut self,
         actor: Oid,
@@ -752,20 +803,83 @@ impl Kernel {
 
     pub fn checkpoint(&mut self, store: &mut Store) -> Result<u64> {
         self.ensure_quiescent()?;
-        let generation = self.committed_generation + 1;
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.saturating_add(1);
         let image = self.encode_image(generation)?;
         store.commit_image(generation, &image)?;
         self.committed_generation = generation;
+        self.mark_journals_durable();
         Ok(generation)
     }
 
+    /// Restores the newest valid checkpoint and replays a clean journal.
+    ///
+    /// Mid-log corruption returns [`Error::JournalCorrupt`]. Orphan records and
+    /// any older image that was refused are visible from
+    /// [`recover_with_report`](Self::recover_with_report). A torn journal tail
+    /// is not an error.
     pub fn recover(store: &Store) -> Result<Self> {
-        let image = store.read_committed()?;
-        let mut kernel = Self::decode_image(&image)?;
-        for payload in ser::decode_frames(&store.read_journal()?) {
-            kernel.replay_record(&payload)?;
+        Ok(Self::recover_with_report(store)?.0)
+    }
+
+    /// Like [`recover`](Self::recover), and reports which generation was used.
+    pub fn recover_with_report(store: &Store) -> Result<(Self, RecoveryReport)> {
+        Self::recover_inner(store, false)
+    }
+
+    /// Restores the valid journal prefix after mid-log corruption.
+    ///
+    /// The report's `dropped_journal` names the bytes that were not applied.
+    /// A clean log leaves that field empty, so a lossy result is never reported
+    /// as a clean one. This is for an operator who has already decided to drop
+    /// the damaged tail.
+    pub fn recover_lossy(store: &Store) -> Result<(Self, RecoveryReport)> {
+        Self::recover_inner(store, true)
+    }
+
+    fn recover_inner(store: &Store, lossy: bool) -> Result<(Self, RecoveryReport)> {
+        let loaded = store.read_committed(validate_image)?;
+        let mut kernel = Self::decode_image(&loaded.image)?;
+        let disk_next = store.highest_generation()?.saturating_add(1);
+        if disk_next > kernel.next_generation {
+            kernel.next_generation = disk_next;
         }
-        Ok(kernel)
+        let journal = store.read_journal()?;
+        let scan = ser::scan_journal(&journal);
+        let mut orphans = Vec::new();
+        for (offset, payload) in &scan.frames {
+            match kernel.replay_record(payload) {
+                Ok(Replay::Orphan { seq, journal }) => {
+                    orphans.push(OrphanRecord { seq, journal });
+                }
+                Ok(Replay::Applied | Replay::Stale) => {}
+                Err(_) => {
+                    return finish_journal(
+                        kernel,
+                        loaded.generation,
+                        loaded.newer_rejected,
+                        orphans,
+                        Some(DroppedBytes {
+                            start: *offset as u64,
+                            end: journal.len() as u64,
+                        }),
+                        lossy,
+                    );
+                }
+            }
+        }
+        let dropped = scan.dropped.map(|(start, end)| DroppedBytes {
+            start: start as u64,
+            end: end as u64,
+        });
+        finish_journal(
+            kernel,
+            loaded.generation,
+            loaded.newer_rejected,
+            orphans,
+            dropped,
+            lossy,
+        )
     }
 
     /// Objects this domain can name by following the keys it holds.
@@ -1161,6 +1275,9 @@ impl Kernel {
             });
         }
         let _ = self.lookup(key)?;
+        if !self.durable_journals.contains(&key.oid) {
+            return Err(Error::NotYetDurable);
+        }
         let seq = self.journal_seq + 1;
         let record = encode_log(seq, key.oid, kind, token, payload);
         store.append_journal(&ser::frame(&record))?;
@@ -1175,16 +1292,28 @@ impl Kernel {
         }
     }
 
-    fn replay_record(&mut self, payload: &[u8]) -> Result<()> {
+    fn replay_record(&mut self, payload: &[u8]) -> Result<Replay> {
         let (seq, journal, entry) = decode_log(payload)?;
         if seq <= self.journal_seq {
-            return Ok(());
+            return Ok(Replay::Stale);
         }
         self.journal_seq = seq;
-        if let Some(Object::Journal(obj)) = self.objects.get_mut(&journal) {
-            obj.entries.push(entry);
+        match self.objects.get_mut(&journal) {
+            Some(Object::Journal(obj)) => {
+                obj.entries.push(entry);
+                Ok(Replay::Applied)
+            }
+            _ => Ok(Replay::Orphan { seq, journal }),
         }
-        Ok(())
+    }
+
+    fn mark_journals_durable(&mut self) {
+        self.durable_journals = self
+            .objects
+            .iter()
+            .filter(|(_, object)| matches!(object, Object::Journal(_)))
+            .map(|(oid, _)| *oid)
+            .collect();
     }
 
     fn ensure_quiescent(&self) -> Result<()> {
@@ -1458,16 +1587,85 @@ impl Kernel {
             objects.insert(oid, object);
         }
         r.finish()?;
+        let durable_journals = objects
+            .iter()
+            .filter(|(_, object)| matches!(object, Object::Journal(_)))
+            .map(|(oid, _)| *oid)
+            .collect();
         Ok(Self {
             objects,
             next_oid,
             next_brand,
             committed_generation: generation,
+            next_generation: generation.saturating_add(1),
+            durable_journals,
             journal_seq,
             root,
             programs: BTreeMap::new(),
         })
     }
+}
+
+enum Replay {
+    Applied,
+    Stale,
+    Orphan { seq: u64, journal: Oid },
+}
+
+fn finish_journal(
+    kernel: Kernel,
+    generation: u64,
+    newer_rejected: Vec<RejectedFile>,
+    orphan_records: Vec<OrphanRecord>,
+    dropped: Option<DroppedBytes>,
+    lossy: bool,
+) -> Result<(Kernel, RecoveryReport)> {
+    if let Some(dropped) = dropped.as_ref() {
+        if !lossy {
+            return Err(Error::JournalCorrupt {
+                offset: dropped.start,
+            });
+        }
+    }
+    Ok((
+        kernel,
+        RecoveryReport {
+            generation,
+            newer_rejected,
+            dropped_journal: dropped,
+            orphan_records,
+        },
+    ))
+}
+
+/// Header, checksum, generation, and a full decode. The length is the file
+/// itself: a short file fails the checksum or the header read.
+fn validate_image(expected: u64, image: &[u8]) -> core::result::Result<(), String> {
+    if image.len() < 4 {
+        return Err("truncated".to_string());
+    }
+    let (body, sum_bytes) = image.split_at(image.len() - 4);
+    let sum = u32::from_le_bytes(sum_bytes.try_into().expect("4 bytes"));
+    if ser::crc32(body) != sum {
+        return Err("checksum mismatch".to_string());
+    }
+    if body.len() < 4 + 4 + 8 {
+        return Err("truncated header".to_string());
+    }
+    if &body[0..4] != b"CCPU" {
+        return Err("bad magic".to_string());
+    }
+    let version = u32::from_le_bytes(body[4..8].try_into().expect("4 bytes"));
+    if version != IMAGE_VERSION {
+        return Err("bad version".to_string());
+    }
+    let generation = u64::from_le_bytes(body[8..16].try_into().expect("8 bytes"));
+    if generation != expected {
+        return Err(format!("generation {generation} does not match {expected}"));
+    }
+    Kernel::decode_image(image)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 fn check_receive_range(start: u8, len: u8) -> Result<()> {
