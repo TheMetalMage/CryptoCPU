@@ -4159,6 +4159,7 @@ fn c10_journal_created_after_checkpoint_drops_records() {
     assert!(restored.describe_slot(root, 1).unwrap().is_none());
     assert_eq!(report.orphan_records.len(), 1);
     assert!(report.orphan_records[0].seq >= 1);
+    assert_eq!(report.orphan_records[0].payload_len, 4);
 }
 
 #[test]

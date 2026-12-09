@@ -41,10 +41,14 @@ pub struct DroppedBytes {
 }
 
 /// A journal record whose object was not in the restored checkpoint.
+///
+/// `payload_len` is how many payload bytes were dropped. Those bytes are not
+/// stored in the report and cannot be recovered from it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrphanRecord {
     pub seq: u64,
     pub journal: Oid,
+    pub payload_len: u64,
 }
 
 /// What recovery used, and what it refused.
@@ -856,8 +860,16 @@ impl Kernel {
         let mut orphans = Vec::new();
         for (offset, payload) in &scan.frames {
             match kernel.replay_record(payload) {
-                Ok(Replay::Orphan { seq, journal }) => {
-                    orphans.push(OrphanRecord { seq, journal });
+                Ok(Replay::Orphan {
+                    seq,
+                    journal,
+                    payload_len,
+                }) => {
+                    orphans.push(OrphanRecord {
+                        seq,
+                        journal,
+                        payload_len,
+                    });
                 }
                 Ok(Replay::Applied | Replay::Stale) => {}
                 Err(_) => {
@@ -1312,7 +1324,19 @@ impl Kernel {
                 obj.entries.push(entry);
                 Ok(Replay::Applied)
             }
-            _ => Ok(Replay::Orphan { seq, journal }),
+            _ => {
+                let payload_len = match &entry {
+                    JournalEntry::Note { payload, .. } | JournalEntry::Intent { payload, .. } => {
+                        payload.len() as u64
+                    }
+                    JournalEntry::IntentDone { .. } => 0,
+                };
+                Ok(Replay::Orphan {
+                    seq,
+                    journal,
+                    payload_len,
+                })
+            }
         }
     }
 
@@ -1618,7 +1642,11 @@ impl Kernel {
 enum Replay {
     Applied,
     Stale,
-    Orphan { seq: u64, journal: Oid },
+    Orphan {
+        seq: u64,
+        journal: Oid,
+        payload_len: u64,
+    },
 }
 
 fn finish_journal(
