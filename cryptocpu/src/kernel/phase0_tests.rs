@@ -22,7 +22,7 @@ use crate::object::{Header, Object, OBJECT_COST, PAGE_COST, SLOT_COUNT};
 use crate::oid::Oid;
 use crate::store::{FaultPoint, Store, RETAINED_GENERATIONS};
 
-use super::{Kernel, NewProcess, Program};
+use super::{AuthReplay, AuthorityAction, Kernel, NewProcess, Program};
 
 const QUOTA: u64 = 1_000_000;
 
@@ -2032,7 +2032,7 @@ fn harness() -> (Kernel, Model) {
     (kernel, model)
 }
 
-fn kernel_apply(kernel: &mut Kernel, actor: Oid, op: &Op) -> Result<()> {
+fn kernel_apply(kernel: &mut Kernel, store: &mut Store, actor: Oid, op: &Op) -> Result<()> {
     match op {
         Op::CreatePage { bank, dest, .. } => kernel
             .create_page(actor, *bank as usize, *dest as usize)
@@ -2137,8 +2137,8 @@ fn kernel_apply(kernel: &mut Kernel, actor: Oid, op: &Op) -> Result<()> {
         } => kernel.store_key(actor, *node as usize, *index as usize, *src as usize),
         Op::Read { slot, .. } => kernel.read_page(actor, *slot as usize, 0, 1).map(|_| ()),
         Op::Write { slot, byte, .. } => kernel.write_page(actor, *slot as usize, 0, &[*byte]),
-        Op::Disable { slot, .. } => kernel.disable_forwarder(actor, *slot as usize),
-        Op::Destroy { slot, .. } => kernel.destroy(actor, *slot as usize),
+        Op::Disable { slot, .. } => kernel.disable_forwarder(actor, *slot as usize, store),
+        Op::Destroy { slot, .. } => kernel.destroy(actor, *slot as usize, store),
         Op::Call { slot, pass, .. } => {
             let pass: Vec<usize> = pass.iter().map(|slot| *slot as usize).collect();
             kernel.call(actor, *slot as usize, b"m", &pass).map(|_| ())
@@ -2151,10 +2151,12 @@ fn kernel_apply(kernel: &mut Kernel, actor: Oid, op: &Op) -> Result<()> {
 }
 
 fn run_sequence(ops: &[Op]) {
+    let tmp = TmpDir::new("seq");
+    let mut store = Store::open(&tmp.0).unwrap();
     let (mut kernel, mut model) = harness();
     for (index, op) in ops.iter().enumerate() {
         let actor = Oid(model.actor_raw(op.actor()));
-        let kernel_result = kernel_apply(&mut kernel, actor, op);
+        let kernel_result = kernel_apply(&mut kernel, &mut store, actor, op);
         let model_result = model.apply(op);
         assert_eq!(
             kernel_result.is_ok(),
@@ -2381,10 +2383,12 @@ fn scripted_ops() -> Vec<(Op, bool)> {
 
 #[test]
 fn reference_model_matches_scripted_ops() {
+    let tmp = TmpDir::new("scripted");
+    let mut store = Store::open(&tmp.0).unwrap();
     let (mut kernel, mut model) = harness();
     for (index, (op, expect_ok)) in scripted_ops().iter().enumerate() {
         let actor = Oid(model.actor_raw(op.actor()));
-        let kernel_result = kernel_apply(&mut kernel, actor, op);
+        let kernel_result = kernel_apply(&mut kernel, &mut store, actor, op);
         let model_result = model.apply(op);
         assert_eq!(
             kernel_result.is_ok(),
@@ -2400,7 +2404,7 @@ fn reference_model_matches_scripted_ops() {
     }
 }
 
-fn probe_unauthorized(kernel: &mut Kernel, actor: Oid) {
+fn probe_unauthorized(kernel: &mut Kernel, store: &mut Store, actor: Oid) {
     for slot in 0..SLOT_COUNT {
         let described = kernel.describe_slot(actor, slot);
         let Some(described) = described.ok() else {
@@ -2415,7 +2419,7 @@ fn probe_unauthorized(kernel: &mut Kernel, actor: Oid) {
             }
             Some(view) if view.sensory => {
                 assert_unchanged(kernel, |kernel| kernel.write_page(actor, slot, 0, b"x"));
-                assert_unchanged(kernel, |kernel| kernel.destroy(actor, slot));
+                assert_unchanged(kernel, |kernel| kernel.destroy(actor, slot, store));
             }
             _ => {}
         }
@@ -2889,7 +2893,7 @@ fn patch_receive_range(image: &[u8], start: u8, len: u8) -> Vec<u8> {
 }
 
 fn first_process_range_offset(body: &[u8]) -> usize {
-    let mut at = 4 + 4 + 8 + 16 + 8 + 8 + 16;
+    let mut at = 4 + 4 + 8 + 16 + 8 + 8 + 8 + 16;
     let count = u32::from_le_bytes(body[at..at + 4].try_into().unwrap()) as usize;
     at += 4;
     for _ in 0..count {
@@ -3141,17 +3145,19 @@ proptest! {
 
     #[test]
     fn p3_unauthorized_ops_leave_state_unchanged(ops in prop::collection::vec(op_strategy(), 0..24)) {
+        let tmp = TmpDir::new("p3");
+        let mut store = Store::open(&tmp.0).unwrap();
         let (mut kernel, mut model) = harness();
         for op in &ops {
             let actor = Oid(model.actor_raw(op.actor()));
-            let kernel_result = kernel_apply(&mut kernel, actor, op);
+            let kernel_result = kernel_apply(&mut kernel, &mut store, actor, op);
             let model_result = model.apply(op);
             assert_eq!(kernel_result.is_ok(), model_result.is_ok(), "{op:?} {kernel_result:?}");
             model.assert_matches(&kernel);
         }
         let root = kernel.root();
         if kernel.reachable_from(root).is_ok() {
-            probe_unauthorized(&mut kernel, root);
+            probe_unauthorized(&mut kernel, &mut store, root);
         }
     }
 
@@ -3163,10 +3169,12 @@ proptest! {
 
     #[test]
     fn p5_random_destroys_match_reference(ops in prop::collection::vec(op_strategy(), 0..40)) {
+        let tmp = TmpDir::new("p5");
+        let mut store = Store::open(&tmp.0).unwrap();
         let (mut kernel, mut model) = harness();
         for op in &ops {
             let actor = Oid(model.actor_raw(op.actor()));
-            let kernel_result = kernel_apply(&mut kernel, actor, op);
+            let kernel_result = kernel_apply(&mut kernel, &mut store, actor, op);
             let model_result = model.apply(op);
             assert_eq!(kernel_result.is_ok(), model_result.is_ok(), "{op:?} {kernel_result:?}");
             model.assert_matches(&kernel);
@@ -3184,6 +3192,8 @@ proptest! {
 
 #[test]
 fn p3_bad_authority_does_not_change_the_image() {
+    let tmp = TmpDir::new("p3-bad");
+    let mut store = Store::open(&tmp.0).unwrap();
     let mut kernel = Kernel::boot(QUOTA);
     let root = kernel.root();
     kernel.create_page(root, 0, 1).unwrap();
@@ -3201,12 +3211,12 @@ fn p3_bad_authority_does_not_change_the_image() {
     assert_unchanged(&mut kernel, |kernel| kernel.write_page(root, 0, 0, b"x"));
     assert_unchanged(&mut kernel, |kernel| kernel.write_page(root, 3, 0, b"x"));
     assert_unchanged(&mut kernel, |kernel| kernel.store_key(root, 4, 1, 1));
-    assert_unchanged(&mut kernel, |kernel| kernel.destroy(root, 3));
+    assert_unchanged(&mut kernel, |kernel| kernel.destroy(root, 3, &mut store));
     assert_unchanged(&mut kernel, |kernel| {
         kernel.create_page(root, 8, 10).map(|_| ())
     });
 
-    kernel.destroy(root, 1).unwrap();
+    kernel.destroy(root, 1, &mut store).unwrap();
     assert_unchanged(&mut kernel, |kernel| {
         kernel.read_page(root, 5, 0, 1).map(|_| ())
     });
@@ -3214,7 +3224,7 @@ fn p3_bad_authority_does_not_change_the_image() {
 
     kernel.create_page(root, 0, 1).unwrap();
     kernel.create_forwarder(root, 0, 1, 5).unwrap();
-    kernel.disable_forwarder(root, 5).unwrap();
+    kernel.disable_forwarder(root, 5, &mut store).unwrap();
     assert_unchanged(&mut kernel, |kernel| {
         kernel.read_page(root, 5, 0, 1).map(|_| ())
     });
@@ -3225,6 +3235,8 @@ fn p3_bad_authority_does_not_change_the_image() {
 
 #[test]
 fn p5_destroyed_keys_stay_stale_and_oids_are_not_reused() {
+    let tmp = TmpDir::new("p5-stale");
+    let mut store = Store::open(&tmp.0).unwrap();
     let mut kernel = Kernel::boot(QUOTA);
     let root = kernel.root();
     let first = kernel.create_page(root, 0, 1).unwrap();
@@ -3232,7 +3244,7 @@ fn p5_destroyed_keys_stay_stale_and_oids_are_not_reused() {
     kernel.copy_key(root, 1, 3, Weaken::ReadOnly).unwrap();
     kernel.create_node(root, 0, 4).unwrap();
     kernel.store_key(root, 4, 0, 1).unwrap();
-    kernel.destroy(root, 1).unwrap();
+    kernel.destroy(root, 1, &mut store).unwrap();
     assert_eq!(
         kernel.read_page(root, 2, 0, 1).unwrap_err(),
         Error::StaleKey
@@ -3257,7 +3269,7 @@ fn p5_destroyed_keys_stay_stale_and_oids_are_not_reused() {
     kernel.create_space_bank(root, 0, 20_000, 6).unwrap();
     let child = kernel.create_page(root, 6, 7).unwrap();
     kernel.copy_key(root, 7, 8, Weaken::None).unwrap();
-    kernel.destroy(root, 6).unwrap();
+    kernel.destroy(root, 6, &mut store).unwrap();
     assert_eq!(
         kernel.read_page(root, 8, 0, 1).unwrap_err(),
         Error::StaleKey
@@ -3329,7 +3341,7 @@ fn p6_disabled_forwarder_fails_on_every_path() {
 
     assert_eq!(kernel.read_page(agent, 0, 0, 1).unwrap(), b"p");
     kernel.fetch_key(root, 2, 1, 15).unwrap();
-    kernel.disable_forwarder(root, 15).unwrap();
+    kernel.disable_forwarder(root, 15, &mut store).unwrap();
     assert_eq!(
         kernel.read_page(agent, 0, 0, 1).unwrap_err(),
         Error::Revoked
@@ -3352,7 +3364,7 @@ fn p6_disabled_forwarder_fails_on_every_path() {
 
     kernel.fetch_key(root, 2, 2, 15).unwrap();
     kernel.fetch_key(root, 15, 0, 12).unwrap();
-    kernel.disable_forwarder(root, 15).unwrap();
+    kernel.disable_forwarder(root, 15, &mut store).unwrap();
     assert_eq!(
         kernel.fetch_key(agent, 2, 0, 3).unwrap_err(),
         Error::Revoked
@@ -3365,14 +3377,14 @@ fn p6_disabled_forwarder_fails_on_every_path() {
 
     kernel.fetch_key(root, 2, 3, 15).unwrap();
     kernel.create_page(root, 15, 12).unwrap();
-    kernel.disable_forwarder(root, 15).unwrap();
+    kernel.disable_forwarder(root, 15, &mut store).unwrap();
     assert_eq!(kernel.create_page(agent, 3, 4).unwrap_err(), Error::Revoked);
     kernel.create_page(root, 3, 12).unwrap();
 
     kernel.fetch_key(root, 2, 5, 15).unwrap();
     kernel.checkpoint(&mut store).unwrap();
     kernel.journal_note(root, 15, b"ok", &mut store).unwrap();
-    kernel.disable_forwarder(root, 15).unwrap();
+    kernel.disable_forwarder(root, 15, &mut store).unwrap();
     assert_eq!(
         kernel
             .journal_note(agent, 4, b"no", &mut store)
@@ -3382,23 +3394,23 @@ fn p6_disabled_forwarder_fails_on_every_path() {
     kernel.journal_note(root, 5, b"ok2", &mut store).unwrap();
 
     kernel.fetch_key(root, 2, 6, 15).unwrap();
-    kernel.disable_forwarder(root, 15).unwrap();
+    kernel.disable_forwarder(root, 15, &mut store).unwrap();
     assert_eq!(kernel.seal(agent, 5, 9, 3, 4).unwrap_err(), Error::Revoked);
     kernel.clear_slot(root, 12).unwrap();
     kernel.seal(root, 6, 1, 0, 12).unwrap();
 
     kernel.fetch_key(root, 2, 7, 15).unwrap();
-    kernel.disable_forwarder(root, 15).unwrap();
+    kernel.disable_forwarder(root, 15, &mut store).unwrap();
     assert_eq!(kernel.unseal(agent, 6, 9, 4).unwrap_err(), Error::Revoked);
     kernel.unseal(root, 7, 8, 11).unwrap();
 
     kernel.fetch_key(root, 2, 8, 15).unwrap();
-    kernel.disable_forwarder(root, 15).unwrap();
+    kernel.disable_forwarder(root, 15, &mut store).unwrap();
     assert_eq!(kernel.unseal(root, 7, 15, 12).unwrap_err(), Error::Revoked);
 
     kernel.fetch_key(root, 2, 9, 15).unwrap();
     assert_eq!(kernel.call(root, 15, b"z", &[]).unwrap(), b"z");
-    kernel.disable_forwarder(root, 15).unwrap();
+    kernel.disable_forwarder(root, 15, &mut store).unwrap();
     assert_eq!(
         kernel.call(agent, 8, b"z", &[]).unwrap_err(),
         Error::Revoked
@@ -3406,7 +3418,7 @@ fn p6_disabled_forwarder_fails_on_every_path() {
     assert_eq!(kernel.call(root, 9, b"z", &[]).unwrap(), b"z");
 
     kernel.fetch_key(root, 2, 4, 15).unwrap();
-    kernel.disable_forwarder(root, 15).unwrap();
+    kernel.disable_forwarder(root, 15, &mut store).unwrap();
     assert_eq!(
         kernel
             .create_process(root, 0, proc_spec(1, 1, Some(15), 11, 12))
@@ -3415,7 +3427,7 @@ fn p6_disabled_forwarder_fails_on_every_path() {
     );
 
     kernel.fetch_key(root, 2, 1, 12).unwrap();
-    kernel.destroy(root, 12).unwrap();
+    kernel.destroy(root, 12, &mut store).unwrap();
     assert_eq!(
         kernel.read_page(agent, 0, 0, 1).unwrap_err(),
         Error::StaleKey
@@ -3830,17 +3842,17 @@ proptest! {
         let (mut kernel, mut model) = harness();
         for op in &ops1 {
             let actor = Oid(model.actor_raw(op.actor()));
-            let kernel_result = kernel_apply(&mut kernel, actor, op);
+            let kernel_result = kernel_apply(&mut kernel, &mut store, actor, op);
             let model_result = model.apply(op);
             prop_assert_eq!(kernel_result.is_ok(), model_result.is_ok());
             model.assert_matches(&kernel);
         }
         kernel.checkpoint(&mut store).unwrap();
         let domains = model.domains.clone();
-        let snap = graph_snap(&kernel, &domains);
+        let checkpoint_image = kernel.encode_image(kernel.committed_generation()).unwrap();
         for op in &ops2 {
             let actor = Oid(model.actor_raw(op.actor()));
-            let kernel_result = kernel_apply(&mut kernel, actor, op);
+            let kernel_result = kernel_apply(&mut kernel, &mut store, actor, op);
             let model_result = model.apply(op);
             prop_assert_eq!(kernel_result.is_ok(), model_result.is_ok());
         }
@@ -3856,23 +3868,162 @@ proptest! {
             }
         }
         let restored = Kernel::recover(&store).unwrap();
-        prop_assert_eq!(graph_snap(&restored, &domains), snap);
+        let expected = kernel_with_authority(&checkpoint_image, &store);
+        prop_assert_eq!(
+            graph_snap(&restored, &domains),
+            graph_snap(&expected, &domains)
+        );
     }
 }
 
-/// Known phase 0 limit T11: disable is not journaled, so recovery restores the
-/// forwarder to the enabled state stored in the checkpoint.
+/// Checkpoint bytes plus authority records that landed after that checkpoint.
+fn kernel_with_authority(image: &[u8], store: &Store) -> Kernel {
+    let mut kernel = Kernel::decode_image(image).unwrap();
+    let bytes = store.read_auth().unwrap();
+    let scan = crate::ser::scan_auth(&bytes).unwrap();
+    let mut pending = Vec::new();
+    for (_, payload) in scan.frames {
+        match kernel.replay_authority(&payload).unwrap() {
+            AuthReplay::Pending(record) => pending.push(record),
+            AuthReplay::Done => {}
+        }
+    }
+    for record in pending {
+        if let AuthReplay::Pending(record) =
+            kernel.replay_authority_record(record.seq, record.action, record.oid)
+        {
+            if record.seq > kernel.auth_seq {
+                kernel.auth_seq = record.seq;
+            }
+        }
+    }
+    kernel
+}
+
+/// Revocation survives recovery. The previous assertion expected the forwarder
+/// to work again, which was the T11 gap.
 #[test]
-#[ignore = "known phase 0 limit T11: revocation is not journaled and recovery undoes it"]
 fn c6_revocation_is_undone_by_recovery() {
     let (tmp, mut store, mut kernel, root) = checkpoint_pair("c6");
     let _ = tmp;
     kernel.create_forwarder(root, 0, 1, 2).unwrap();
     kernel.checkpoint(&mut store).unwrap();
-    kernel.disable_forwarder(root, 2).unwrap();
+    kernel.disable_forwarder(root, 2, &mut store).unwrap();
     assert_eq!(kernel.read_page(root, 2, 0, 2).unwrap_err(), Error::Revoked);
     let restored = Kernel::recover(&store).unwrap();
-    assert_eq!(restored.read_page(root, 2, 0, 2).unwrap(), b"v1");
+    assert_eq!(
+        restored.read_page(root, 2, 0, 2).unwrap_err(),
+        Error::Revoked
+    );
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v1");
+}
+
+#[test]
+fn disable_survives_recovery_and_leaves_direct_access() {
+    let (_tmp, mut store, mut kernel, root) = checkpoint_pair("revoke-live");
+    kernel.create_forwarder(root, 0, 1, 2).unwrap();
+    let agent = kernel
+        .create_process(root, 0, proc_spec(0, 1, None, 3, 4))
+        .unwrap();
+    kernel.store_key(root, 4, 0, 2).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    let page = kernel.describe_slot(root, 1).unwrap().unwrap().target;
+    kernel.disable_forwarder(root, 2, &mut store).unwrap();
+    let restored = Kernel::recover(&store).unwrap();
+    assert_eq!(
+        restored.read_page(root, 2, 0, 2).unwrap_err(),
+        Error::Revoked
+    );
+    assert!(!restored.reachable_from(agent).unwrap().contains(&page));
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v1");
+    let again = Kernel::recover(&store).unwrap();
+    assert_eq!(again.read_page(root, 2, 0, 2).unwrap_err(), Error::Revoked);
+    assert_eq!(again.read_page(root, 1, 0, 2).unwrap(), b"v1");
+    assert!(!again.reachable_from(agent).unwrap().contains(&page));
+}
+
+#[test]
+fn destroy_bank_survives_recovery() {
+    let (_tmp, mut store, mut kernel, root) = checkpoint_pair("bank-die");
+    kernel.create_space_bank(root, 0, 50_000, 2).unwrap();
+    kernel.create_page(root, 2, 3).unwrap();
+    kernel.copy_key(root, 3, 4, Weaken::None).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    kernel.destroy(root, 2, &mut store).unwrap();
+    let restored = Kernel::recover(&store).unwrap();
+    assert_eq!(
+        restored.read_page(root, 4, 0, 1).unwrap_err(),
+        Error::StaleKey
+    );
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v1");
+    let again = Kernel::recover(&store).unwrap();
+    assert_eq!(again.read_page(root, 4, 0, 1).unwrap_err(), Error::StaleKey);
+}
+
+#[test]
+fn destroy_of_a_widely_copied_key_survives_recovery() {
+    let (_tmp, mut store, mut kernel, root) = checkpoint_pair("copies");
+    kernel.copy_key(root, 1, 2, Weaken::None).unwrap();
+    kernel.copy_key(root, 1, 3, Weaken::ReadOnly).unwrap();
+    kernel.copy_key(root, 1, 4, Weaken::Sense).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    kernel.destroy(root, 1, &mut store).unwrap();
+    let restored = Kernel::recover(&store).unwrap();
+    for slot in 2..5 {
+        assert_eq!(
+            restored.read_page(root, slot, 0, 2).unwrap_err(),
+            Error::StaleKey,
+            "slot {slot}"
+        );
+    }
+}
+
+#[test]
+fn authority_append_faults_do_not_acknowledge_a_lost_revocation() {
+    for fault in [
+        FaultPoint::BeforeAuthWrite,
+        FaultPoint::BeforeAuthFsync,
+        FaultPoint::AfterAuthFsync,
+    ] {
+        let (_tmp, mut store, mut kernel, root) = checkpoint_pair("auth-fault");
+        kernel.create_forwarder(root, 0, 1, 2).unwrap();
+        kernel.checkpoint(&mut store).unwrap();
+        store.inject_fault(fault);
+        assert_eq!(
+            kernel.disable_forwarder(root, 2, &mut store).unwrap_err(),
+            Error::FaultInjected
+        );
+        assert_eq!(kernel.read_page(root, 2, 0, 2).unwrap(), b"v1");
+        let bytes = store.read_auth().unwrap();
+        let scan = crate::ser::scan_auth(&bytes).unwrap();
+        let restored = Kernel::recover(&store).unwrap();
+        if scan.frames.is_empty() {
+            assert_eq!(restored.read_page(root, 2, 0, 2).unwrap(), b"v1");
+        } else {
+            assert_eq!(
+                restored.read_page(root, 2, 0, 2).unwrap_err(),
+                Error::Revoked
+            );
+        }
+    }
+}
+
+#[test]
+fn authority_record_for_a_missing_object_is_reported() {
+    let (_tmp, mut store, mut kernel, root) = checkpoint_pair("missing-auth");
+    kernel.create_page(root, 0, 2).unwrap();
+    let page = kernel.describe_slot(root, 2).unwrap().unwrap().target;
+    kernel.destroy(root, 2, &mut store).unwrap();
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert!(restored.describe_slot(root, 2).unwrap().is_none());
+    assert!(
+        report
+            .unresolved_authority
+            .iter()
+            .any(|record| record.oid == page && record.action == AuthorityAction::Destroy),
+        "{:?}",
+        report.unresolved_authority
+    );
 }
 
 fn frame_starts(bytes: &[u8]) -> Vec<usize> {
@@ -4373,14 +4524,14 @@ proptest! {
         let (mut kernel, model) = harness();
         for op in &ops {
             let actor = Oid(model.actor_raw(op.actor()));
-            let _ = kernel_apply(&mut kernel, actor, op);
+            let _ = kernel_apply(&mut kernel, &mut store, actor, op);
         }
         prop_assume!(kernel.checkpoint(&mut store).is_ok());
         let saved_generation = kernel.committed_generation();
         let saved = kernel.encode_image(saved_generation).unwrap();
         for op in &more {
             let actor = Oid(model.actor_raw(op.actor()));
-            let _ = kernel_apply(&mut kernel, actor, op);
+            let _ = kernel_apply(&mut kernel, &mut store, actor, op);
         }
         let attempted = kernel.next_generation();
         let attempted_image = kernel.encode_image(attempted).unwrap();
@@ -4394,7 +4545,7 @@ proptest! {
         if crashed == Err(Error::Busy) {
             let (restored, report) = Kernel::recover_with_report(&store).unwrap();
             let got = restored.encode_image(restored.committed_generation()).unwrap();
-            prop_assert_eq!(got, saved);
+            prop_assert_eq!(got, kernel_with_authority(&saved, &store).encode_image(saved_generation).unwrap());
             prop_assert_eq!(report.generation, saved_generation);
             prop_assert!(report.dropped_journal.is_none());
             return Ok(());
@@ -4406,10 +4557,77 @@ proptest! {
             prop_assert_eq!(got, attempted_image);
             prop_assert_eq!(report.generation, attempted);
         } else {
-            prop_assert_eq!(got, saved);
+            prop_assert_eq!(
+                got,
+                kernel_with_authority(&saved, &store)
+                    .encode_image(saved_generation)
+                    .unwrap()
+            );
             prop_assert_eq!(report.generation, saved_generation);
         }
         prop_assert!(report.dropped_journal.is_none());
         prop_assert!(report.newer_rejected.is_empty());
+    }
+}
+
+proptest! {
+    #![proptest_config(io_config())]
+    #[test]
+    fn acknowledged_revocation_survives_recovery(
+        steps in prop::collection::vec((0u8..3, 0u8..4), 1..8),
+    ) {
+        let (_tmp, mut store, mut kernel, root) = checkpoint_pair("ack-revoke");
+        kernel.create_forwarder(root, 0, 1, 2).unwrap();
+        kernel.copy_key(root, 1, 4, Weaken::None).unwrap();
+        kernel.create_space_bank(root, 0, 50_000, 3).unwrap();
+        kernel.create_page(root, 3, 5).unwrap();
+        kernel.checkpoint(&mut store).unwrap();
+        let mut disabled = false;
+        let mut page_destroyed = false;
+        let mut bank_destroyed = false;
+        for (op, fault) in steps {
+            match fault {
+                1 => store.inject_fault(FaultPoint::BeforeAuthWrite),
+                2 => store.inject_fault(FaultPoint::BeforeAuthFsync),
+                3 => store.inject_fault(FaultPoint::AfterAuthFsync),
+                _ => {}
+            }
+            let result = match op {
+                0 => kernel.disable_forwarder(root, 2, &mut store),
+                1 => kernel.destroy(root, 1, &mut store),
+                _ => kernel.destroy(root, 3, &mut store),
+            };
+            if fault == 0 {
+                if result.is_ok() {
+                    match op {
+                        0 => disabled = true,
+                        1 => page_destroyed = true,
+                        _ => bank_destroyed = true,
+                    }
+                }
+            } else {
+                prop_assert!(result.is_err());
+            }
+        }
+        let restored = Kernel::recover(&store).unwrap();
+        if disabled {
+            prop_assert_eq!(
+                restored.read_page(root, 2, 0, 2).unwrap_err(),
+                Error::Revoked
+            );
+        }
+        if page_destroyed {
+            prop_assert_eq!(
+                restored.read_page(root, 4, 0, 1).unwrap_err(),
+                Error::StaleKey
+            );
+        }
+        if bank_destroyed {
+            prop_assert_eq!(
+                restored.read_page(root, 5, 0, 1).unwrap_err(),
+                Error::StaleKey
+            );
+        }
+        let _ = root;
     }
 }

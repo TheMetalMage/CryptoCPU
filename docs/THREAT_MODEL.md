@@ -113,7 +113,7 @@ Status legend: **Mitigated** = code enforces it and an existing test shows it on
 |---|---|---|
 | T9 | Holder of a raw key can't be revoked | Design: library policy, wrap by default (§5.1). **Partial**, not kernel-enforced. |
 | T10 | Grantee disables the forwarder it was given (denial to sibling grantees) | Any holder of the forwarder key can call `disable_forwarder`. Per-client forwarders (composition, §3.4) limit blast radius. **Partial** (policy). |
-| T11 | **Revocation undone by crash recovery.** Revocation is not journaled. | Probe: checkpoint, then `disable_forwarder`, then recover → the forwarder's target was readable again. Design §4.4 says authority after recovery is what it was at the checkpoint, so this is consistent with the design, but it conflicts with a naive reading of "revocation actually cuts access". **Known Phase 0 limit (§11):** revocation and destruction are durable only after the next checkpoint. Ignored test `c6_revocation_is_undone_by_recovery`. |
+| T11 | **Revocation undone by crash recovery.** | **Fixed for `disable_forwarder` and `destroy`.** Each call appends a CRC-framed record to `auth.log` and syncs it before changing memory. If the append fails, the call returns the error and memory is unchanged. The checkpoint image stores `auth_seq`, the last record it already reflects, and a successful commit drops log records at or below that sequence. Recovery replays records with a greater sequence. Replay is idempotent. A record whose object is not in the image and does not appear during replay is listed in `unresolved_authority` and is not dropped silently. A torn or zero-filled tail sets `auth_ignored_tail`. Mid-log corruption is `JournalCorrupt` unless `recover_lossy`, which sets `auth_dropped`. **Still checkpoint-only:** creating an object, copying a key, and every grant. Those appear after recovery only if a checkpoint committed them. A call that returns `Ok` is not later lost. A call that returns an error is not treated as acknowledged; if its bytes still reached the log, recovery applies that record rather than reusing its sequence. Tests: `c6_revocation_is_undone_by_recovery`, `disable_survives_recovery_and_leaves_direct_access`, `destroy_bank_survives_recovery`, `destroy_of_a_widely_copied_key_survives_recovery`, `authority_append_faults_do_not_acknowledge_a_lost_revocation`, `acknowledged_revocation_survives_recovery`. |
 
 ### 6.3 Space banks and meters
 
@@ -126,7 +126,7 @@ Status legend: **Mitigated** = code enforces it and an existing test shows it on
 
 ### 6.4 Persistence: checkpoints (`store.rs`, image codec) and journal
 
-Write boundaries in `Store::commit_image`: (1) write `gen-N.partial`, (2) fsync file, (3) rename to `gen-N.bin`, (4) fsync dir, (5) write `COMMIT.partial`, (6) fsync file, (7) rename to `COMMIT`, (8) fsync dir. Journal append: write, fsync file, fsync dir. `FaultPoint` covers `BeforeSnapshotRename`, `TruncateGeneration` (the generation file is left short of its full length), `BeforeCommitRename`, `AfterCommitRename` (the commit record is renamed and the directory is not yet synced), and `RetentionFails` (retention errors after the commit directory sync). **Assumption A2:** rename within one directory is atomic and a directory fsync makes the rename durable on the target filesystem.
+Write boundaries in `Store::commit_image`: (1) write `gen-N.partial`, (2) fsync file, (3) rename to `gen-N.bin`, (4) fsync dir, (5) write `COMMIT.partial`, (6) fsync file, (7) rename to `COMMIT`, (8) fsync dir. Journal append: write, fsync file, fsync dir. `FaultPoint` covers `BeforeSnapshotRename`, `TruncateGeneration` (the generation file is left short of its full length), `BeforeCommitRename`, `AfterCommitRename` (the commit record is renamed and the directory is not yet synced), `RetentionFails` (retention errors after the commit directory sync), and the authority-log boundaries `BeforeAuthWrite`, `BeforeAuthFsync`, and `AfterAuthFsync`. **Assumption A2:** rename within one directory is atomic and a directory fsync makes the rename durable on the target filesystem.
 
 | ID | Threat | Mitigation / status |
 |---|---|---|
@@ -152,10 +152,9 @@ Write boundaries in `Store::commit_image`: (1) write `gen-N.partial`, (2) fsync 
 
 1. **T5** Invocation deposit overwrites callee slots 0..n. Fixed (§6.1): the receive range is an inbox, and cleanup removes only the keys left in the slots this invocation delivered into. An identical key the callee already holds in a later range slot stays. An unanswered call does not leave its resume key behind. Residual risk is a private key the callee stores in a slot the next delivery needs.
 2. **T8** Badge is not delivered to the callee.
-3. **T11** Revocation and destruction are lost if recovery uses an earlier checkpoint (not journaled).
-4. **T13** Failed create with an invalid destination slot leaks bank quota.
+3. **T13** Failed create with an invalid destination slot leaks bank quota.
 
-T5, T8, T13, T18, T19, and T20 are fixed in code (regression tests in §11). T11 is the accepted Phase 0 limit (§11). CRC-32 (T22) detects accidental corruption and is not tamper evidence.
+T5, T8, T11, T13, T18, T19, and T20 are fixed in code (regression tests in §11). Creating authority is still durable only when a checkpoint commits it. CRC-32 (T22) detects accidental corruption and is not tamper evidence.
 
 ---
 
@@ -182,7 +181,7 @@ Details and sizing are in `PHASE0_TEST_PLAN.md`.
 | I3 Only keys | P3 ops on empty/wrong-type/sensory slots always fail; actor with no key to X cannot reach X | — | demo scenario |
 | I4 Enumerable | P4 `reachable_from` equals brute-force reference; disabled forwarders excluded | C4 | `forwarder_disable_removes_authority_but_not_the_stored_target` |
 | I5 Stale keys | P5 after destroy, all keys minted before fail on every op; OIDs never reused | C5 destroyed stays destroyed after recovery | `destroyed_keys_go_stale_and_oids_are_not_reused` |
-| I6 Revocation | P6 disable/destroy forwarder ⇒ every copy fails on every op path; bank destroy ⇒ children stale | C6 **revocation then crash (expected to fail today, T11)** | `forwarder_disable_...`, `space_bank_destruction_reclaims_allocations` |
+| I6 Revocation | P6 disable/destroy forwarder ⇒ every copy fails on every op path; bank destroy ⇒ children stale | C6 disable/destroy then crash keeps the revocation (T11) | `forwarder_disable_...`, `space_bank_destruction_reclaims_allocations` |
 | I7 Accounting | P7 quota never negative/exceeded; allocate+destroy returns quota; failed ops don't leak (T13) | C7 quotas identical after recovery | `tiny_bank_cannot_allocate_a_page`, `meter_bounds_the_calling_domain` |
 | I8 Crash consistency | P8 encode/decode roundtrip; random byte corruption of image ⇒ error, never panic | C1 every write boundary; C2 torn files at random offsets; C3 corrupt newest image falls back (T18) | `crash_before_commit_rename_...`, `snapshot_roundtrip_...` |
 | I9 Journal replay | P9 random note/intent/done sequences: `open_intents` correct; replay once | C8 torn tail at every offset; C9 mid-log corruption is `JournalCorrupt` (T20); C10 a journal must be checkpointed before use (T19) | `torn_journal_tail_does_not_drop_the_previous_record` |
@@ -201,23 +200,23 @@ Details and sizing are in `PHASE0_TEST_PLAN.md`.
 
 ## 11. Known Phase 0 limits
 
-T5, T8, T13, T18, T19, and T20 are fixed in this tree. T11 is the accepted Phase 0 limit. Its ignored test demonstrates the behavior that is still true. `cargo test` skips it. `cargo test -- --ignored` runs it, and it passes for as long as the limit remains. CRC-32 remains a checksum, not tamper evidence (T22).
+T5, T8, T11, T13, T18, T19, and T20 are fixed in this tree. No Phase 0 limit is currently ignored. Creating objects and granting keys are still durable only at a checkpoint. CRC-32 remains a checksum, not tamper evidence (T22).
 
 | ID | Limit | Ignored test |
 |---|---|---|
 | T5 | Fixed: the receive range is an inbox. Cleanup clears only the slots this invocation delivered into, and only when each still holds that delivered key, so an identical key in a later range slot is kept. An unanswered call does not leave its resume key in slot 0. Residual risk is a private key the callee stores in a slot the next delivery needs. | `unanswered_call_does_not_block_the_next_caller`, `nested_call_does_not_drop_the_outer_resume_key`, `inbox_drops_a_key_the_service_does_not_move`, `service_keeps_a_received_key_it_moves`, `inbox_clear_leaves_an_identical_key_in_a_later_slot` |
 | T8 | Fixed: the start-key badge is an argument of `Program` | `t8_invocation_delivers_start_key_badge` (not ignored; regression) |
 | T13 | Fixed: invalid destination slots are rejected before quota is charged | `t13_invalid_dest_slot_does_not_charge_quota` (not ignored; regression) |
-| T11 | Revocation and destruction are not journaled, so recovery restores the checkpoint's authority | `c6_revocation_is_undone_by_recovery` |
+| T11 | Fixed: `disable_forwarder` and `destroy` are durable once they return `Ok`, via `auth.log`. Creating authority is still durable only at a checkpoint. A torn authority tail is `auth_ignored_tail`. Mid-log damage is `JournalCorrupt` unless `recover_lossy`. | `c6_revocation_is_undone_by_recovery`, `disable_survives_recovery_and_leaves_direct_access`, `destroy_bank_survives_recovery`, `acknowledged_revocation_survives_recovery` |
 | T18 | Fixed: recovery falls back to the newest older image whose header, CRC, and decode succeed, and reports every newer file it refused. A failed commit does not reuse a generation number or delete files. | `c3_corrupt_newest_image_has_no_fallback` (not ignored; regression) |
 | T19 | Fixed: a journal append before that object is in a checkpoint returns `NotYetDurable`. An orphan record already in an older log is listed on the recovery report. | `c10_journal_created_after_checkpoint_drops_records` (not ignored; regression) |
 | T20 | Fixed: stuffed frames make a later marker real evidence of corruption. A torn or zero-filled tail is reported as `ignored_tail`. A finished frame with a bad CRC, including the last frame, is `JournalCorrupt`. CRC-32 is still not tamper evidence, and a zero-filled partial frame can look like a bad CRC. | `c9_mid_journal_corruption_drops_later_records`, `torn_tail_ignores_an_embedded_old_frame`, `flipped_last_frame_payload_is_corrupt`, `zero_filled_journal_tail_is_reported` |
 
-### T11 — Revocation and destruction are not journaled
+### T11 — Revocation is durable when the call returns
 
-Disabling a forwarder or destroying an object after a checkpoint is undone if recovery restores that checkpoint. Authority after recovery is the checkpoint's authority. A revocation becomes durable when a later checkpoint commits.
+`disable_forwarder` and `destroy` append to `auth.log` and sync that record before they change memory. A call that returns `Ok` is still in force after recovery, including when the kernel is dropped without another checkpoint. A call that returns an error does not change memory. If that attempt still left a complete frame on disk, recovery applies it and does not reuse its sequence number. The checkpoint records `auth_seq` and then drops log records it already reflects.
 
-Demonstrated by ignored test `c6_revocation_is_undone_by_recovery`.
+What is durable immediately: those two operations, after `Ok`. What is only reported: a torn or zero-filled authority tail (`auth_ignored_tail`), and a record whose object is absent from the image (`unresolved_authority`). What is still not covered: CRC-32 is not tamper evidence (T22), and creating or copying authority is durable only when a later checkpoint commits. A zero-extended partial authority frame can look like a bad CRC, the same residual as T20.
 
 ### T18 — Fallback when a newer image does not verify
 

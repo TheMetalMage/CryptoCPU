@@ -159,7 +159,7 @@ pub fn run(dir: &Path, log: &mut dyn Write) -> Result<()> {
         kernel.reachable_from(agent)?.contains(&mailbox),
         "reachable before revoke",
     )?;
-    kernel.disable_forwarder(root, 3)?;
+    kernel.disable_forwarder(root, 3, &mut store)?;
     expect_err(kernel.read_page(agent, 0, 0, 5), "revoked", |err| {
         err == &Error::Revoked
     })?;
