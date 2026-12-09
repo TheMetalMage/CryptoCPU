@@ -10,7 +10,7 @@ use crate::key::{DataRights, KeyLabel, Weaken};
 use crate::oid::Oid;
 use crate::store::Store;
 
-fn echo(kernel: &mut Kernel, me: Oid, message: &[u8]) -> Result<()> {
+fn echo(kernel: &mut Kernel, me: Oid, _badge: u64, message: &[u8]) -> Result<()> {
     kernel.reply(me, 0, message)
 }
 

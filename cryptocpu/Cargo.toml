@@ -7,3 +7,6 @@ publish = false
 description = "Phase 0 user-space prototype of a capability-secured persistent kernel"
 
 [dependencies]
+
+[dev-dependencies]
+proptest = { version = "=1.6.0", default-features = false, features = ["std", "bit-set"] }

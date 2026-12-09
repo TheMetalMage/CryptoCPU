@@ -7,7 +7,11 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     EmptySlot,
-    WrongType { expected: &'static str },
+    /// A call or send tried to deposit into a slot that already held a key.
+    SlotOccupied,
+    WrongType {
+        expected: &'static str,
+    },
     InsufficientRights,
     StaleKey,
     Revoked,
@@ -34,6 +38,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::EmptySlot => write!(f, "empty key slot"),
+            Error::SlotOccupied => write!(f, "destination slot occupied"),
             Error::WrongType { expected } => write!(f, "wrong key type, expected {expected}"),
             Error::InsufficientRights => write!(f, "insufficient rights"),
             Error::StaleKey => write!(f, "stale key"),

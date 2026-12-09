@@ -14,8 +14,9 @@ use crate::ser::{self, Reader, Writer};
 use crate::store::Store;
 
 /// Guest program. Phase 0 programs are host functions, not a machine-independent
-/// instruction set. The `Oid` is the simulated current domain.
-pub type Program = fn(&mut Kernel, Oid, &[u8]) -> Result<()>;
+/// instruction set. The `Oid` is the simulated current domain. The `u64` is the
+/// badge on the start key that invoked the program.
+pub type Program = fn(&mut Kernel, Oid, u64, &[u8]) -> Result<()>;
 
 /// Arguments for [`Kernel::create_process`], aside from the calling domain and bank.
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +110,7 @@ impl Kernel {
     }
 
     pub fn create_page(&mut self, actor: Oid, bank_slot: usize, dest_slot: usize) -> Result<Oid> {
+        idx(dest_slot)?;
         let bank = self.bank_key(actor, bank_slot)?;
         let oid = self.mint(bank, PAGE_COST, |header| {
             Object::Page(Page {
@@ -116,23 +118,26 @@ impl Kernel {
                 data: vec![0; PAGE_SIZE],
             })
         })?;
-        self.set_slot(
+        self.install(
             actor,
             dest_slot,
-            Some(Key::page(oid, 1, DataRights::ReadWrite)),
+            Key::page(oid, 1, DataRights::ReadWrite),
+            &[oid],
         )?;
         Ok(oid)
     }
 
     pub fn create_node(&mut self, actor: Oid, bank_slot: usize, dest_slot: usize) -> Result<Oid> {
+        idx(dest_slot)?;
         let bank = self.bank_key(actor, bank_slot)?;
         let oid = self.mint(bank, OBJECT_COST, |header| {
             Object::Node(Box::new(Node::empty(header)))
         })?;
-        self.set_slot(
+        self.install(
             actor,
             dest_slot,
-            Some(Key::node(oid, 1, DataRights::ReadWrite)),
+            Key::node(oid, 1, DataRights::ReadWrite),
+            &[oid],
         )?;
         Ok(oid)
     }
@@ -144,6 +149,7 @@ impl Kernel {
         allowance: u64,
         dest_slot: usize,
     ) -> Result<Oid> {
+        idx(dest_slot)?;
         let bank = self.bank_key(actor, bank_slot)?;
         let oid = self.mint(bank, OBJECT_COST, |header| {
             Object::Meter(Meter {
@@ -151,7 +157,7 @@ impl Kernel {
                 remaining: allowance,
             })
         })?;
-        self.set_slot(actor, dest_slot, Some(meter_key(oid)))?;
+        self.install(actor, dest_slot, meter_key(oid), &[oid])?;
         Ok(oid)
     }
 
@@ -161,6 +167,7 @@ impl Kernel {
         bank_slot: usize,
         dest_slot: usize,
     ) -> Result<Oid> {
+        idx(dest_slot)?;
         let bank = self.bank_key(actor, bank_slot)?;
         let oid = self.mint(bank, OBJECT_COST, |header| {
             Object::Journal(Journal {
@@ -168,7 +175,7 @@ impl Kernel {
                 entries: Vec::new(),
             })
         })?;
-        self.set_slot(actor, dest_slot, Some(journal_key(oid)))?;
+        self.install(actor, dest_slot, journal_key(oid), &[oid])?;
         Ok(oid)
     }
 
@@ -179,6 +186,7 @@ impl Kernel {
         target_slot: usize,
         dest_slot: usize,
     ) -> Result<Oid> {
+        idx(dest_slot)?;
         let bank = self.bank_key(actor, bank_slot)?;
         let target = self.slot_key(actor, target_slot)?;
         if matches!(target.kind, KeyKind::Resume { .. }) {
@@ -191,7 +199,7 @@ impl Kernel {
                 target: Some(target),
             })
         })?;
-        self.set_slot(actor, dest_slot, Some(forwarder_key(oid)))?;
+        self.install(actor, dest_slot, forwarder_key(oid), &[oid])?;
         Ok(oid)
     }
 
@@ -202,6 +210,7 @@ impl Kernel {
         quota: u64,
         dest_slot: usize,
     ) -> Result<Oid> {
+        idx(dest_slot)?;
         let parent = self.bank_key(actor, parent_slot)?;
         let reserve = OBJECT_COST.saturating_add(quota);
         self.debit(parent.oid, reserve)?;
@@ -216,7 +225,10 @@ impl Kernel {
             }),
         );
         self.register_child(parent.oid, oid);
-        self.set_slot(actor, dest_slot, Some(Key::bank(oid, 1)))?;
+        if let Err(err) = self.set_slot(actor, dest_slot, Some(Key::bank(oid, 1))) {
+            let _ = self.destroy_oid(oid);
+            return Err(err);
+        }
         Ok(oid)
     }
 
@@ -226,6 +238,11 @@ impl Kernel {
         bank_slot: usize,
         spec: NewProcess,
     ) -> Result<Oid> {
+        idx(spec.start_slot)?;
+        idx(spec.slots_slot)?;
+        if let Some(slot) = spec.meter_slot {
+            idx(slot)?;
+        }
         if spec.start_slot == spec.slots_slot {
             return Err(Error::Bounds);
         }
@@ -245,10 +262,11 @@ impl Kernel {
                 Some(key.oid)
             }
         };
+        self.ensure_funds(bank.oid, OBJECT_COST.saturating_mul(2))?;
         let slots = self.mint(bank, OBJECT_COST, |header| {
             Object::Node(Box::new(Node::empty(header)))
         })?;
-        let proc = self.mint(bank, OBJECT_COST, |header| {
+        let proc = match self.mint(bank, OBJECT_COST, |header| {
             Object::Process(Process {
                 header,
                 slots,
@@ -257,17 +275,31 @@ impl Kernel {
                 next_resume: 1,
                 call: None,
             })
-        })?;
-        self.set_slot(
+        }) {
+            Ok(oid) => oid,
+            Err(err) => {
+                let _ = self.destroy_oid(slots);
+                return Err(err);
+            }
+        };
+        let minted = [slots, proc];
+        if let Err(err) = self.set_slot(
             actor,
             spec.start_slot,
             Some(Key::start(proc, 1, spec.badge)),
-        )?;
-        self.set_slot(
+        ) {
+            self.refund_oids(&minted);
+            return Err(err);
+        }
+        if let Err(err) = self.set_slot(
             actor,
             spec.slots_slot,
             Some(Key::node(slots, 1, DataRights::ReadWrite)),
-        )?;
+        ) {
+            let _ = self.set_slot(actor, spec.start_slot, None);
+            self.refund_oids(&minted);
+            return Err(err);
+        }
         Ok(proc)
     }
 
@@ -278,20 +310,37 @@ impl Kernel {
         sealer_slot: usize,
         unsealer_slot: usize,
     ) -> Result<()> {
+        idx(sealer_slot)?;
+        idx(unsealer_slot)?;
         if sealer_slot == unsealer_slot {
             return Err(Error::Bounds);
         }
         let bank = self.bank_key(actor, bank_slot)?;
+        self.ensure_funds(bank.oid, OBJECT_COST.saturating_mul(2))?;
         let brand = self.next_brand;
         self.next_brand += 1;
         let sealer = self.mint(bank, OBJECT_COST, |header| {
             Object::Sealer(BrandObject { header, brand })
         })?;
-        let unsealer = self.mint(bank, OBJECT_COST, |header| {
+        let unsealer = match self.mint(bank, OBJECT_COST, |header| {
             Object::Unsealer(BrandObject { header, brand })
-        })?;
-        self.set_slot(actor, sealer_slot, Some(sealer_key(sealer)))?;
-        self.set_slot(actor, unsealer_slot, Some(unsealer_key(unsealer)))?;
+        }) {
+            Ok(oid) => oid,
+            Err(err) => {
+                let _ = self.destroy_oid(sealer);
+                return Err(err);
+            }
+        };
+        let minted = [sealer, unsealer];
+        if let Err(err) = self.set_slot(actor, sealer_slot, Some(sealer_key(sealer))) {
+            self.refund_oids(&minted);
+            return Err(err);
+        }
+        if let Err(err) = self.set_slot(actor, unsealer_slot, Some(unsealer_key(unsealer))) {
+            let _ = self.set_slot(actor, sealer_slot, None);
+            self.refund_oids(&minted);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -303,6 +352,7 @@ impl Kernel {
         bank_slot: usize,
         dest_slot: usize,
     ) -> Result<Oid> {
+        idx(dest_slot)?;
         let sealer = self.effective(self.slot_key(actor, sealer_slot)?)?;
         if sealer.sensory {
             return Err(Error::InsufficientRights);
@@ -323,7 +373,7 @@ impl Kernel {
                 inner,
             })
         })?;
-        self.set_slot(actor, dest_slot, Some(seal_key(oid)))?;
+        self.install(actor, dest_slot, seal_key(oid), &[oid])?;
         Ok(oid)
     }
 
@@ -805,7 +855,7 @@ impl Kernel {
         if key.sensory {
             return Err(Error::InsufficientRights);
         }
-        let KeyKind::Start { .. } = key.kind else {
+        let KeyKind::Start { badge } = key.kind else {
             return Err(Error::WrongType { expected: "start" });
         };
         let program_id = match self.lookup(key)? {
@@ -828,14 +878,19 @@ impl Kernel {
         } else {
             None
         };
-        self.deposit(key.oid, resume, &passed)?;
+        if let Err(err) = self.deposit(key.oid, resume, &passed) {
+            if wants_reply {
+                self.abort_call(actor);
+            }
+            return Err(err);
+        }
         let Some(program) = self.programs.get(&program_id).copied() else {
             if wants_reply {
                 self.abort_call(actor);
             }
             return Err(Error::ProgramMissing(program_id));
         };
-        let ran = program(self, key.oid, message);
+        let ran = program(self, key.oid, badge, message);
         if !wants_reply {
             return ran.map(|_| Vec::new());
         }
@@ -863,10 +918,23 @@ impl Kernel {
         Ok(keys)
     }
 
+    /// Places the resume key (call only, slot 0) and passed keys into the callee.
+    ///
+    /// Every destination slot must be empty. An occupied slot is left as it was,
+    /// and nothing is deposited.
     fn deposit(&mut self, callee: Oid, resume: Option<Key>, passed: &[Key]) -> Result<()> {
         let start = usize::from(resume.is_some());
         if start + passed.len() > SLOT_COUNT {
             return Err(Error::Bounds);
+        }
+        let slots = self.slots_of(callee)?;
+        if resume.is_some() && self.node_slot(slots, 0)?.is_some() {
+            return Err(Error::SlotOccupied);
+        }
+        for offset in 0..passed.len() {
+            if self.node_slot(slots, start + offset)?.is_some() {
+                return Err(Error::SlotOccupied);
+            }
         }
         if let Some(resume) = resume {
             self.set_slot(callee, 0, Some(resume))?;
@@ -1089,6 +1157,31 @@ impl Kernel {
         }
         let _ = self.lookup(key)?;
         Ok(key)
+    }
+
+    fn install(&mut self, actor: Oid, slot: usize, key: Key, refund: &[Oid]) -> Result<()> {
+        if let Err(err) = self.set_slot(actor, slot, Some(key)) {
+            self.refund_oids(refund);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn refund_oids(&mut self, oids: &[Oid]) {
+        for oid in oids.iter().rev() {
+            let _ = self.destroy_oid(*oid);
+        }
+    }
+
+    fn ensure_funds(&self, bank: Oid, cost: u64) -> Result<()> {
+        match self.objects.get(&bank) {
+            Some(Object::SpaceBank(obj)) if obj.remaining >= cost => Ok(()),
+            Some(Object::SpaceBank(_)) => Err(Error::QuotaExhausted),
+            Some(_) => Err(Error::WrongType {
+                expected: "space bank",
+            }),
+            None => Err(Error::MissingObject),
+        }
     }
 
     fn mint(&mut self, bank: Key, cost: u64, build: impl FnOnce(Header) -> Object) -> Result<Oid> {
@@ -1684,10 +1777,13 @@ fn rights_from(byte: u8) -> Result<DataRights> {
 }
 
 #[cfg(test)]
+mod phase0_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn reply_twice(kernel: &mut Kernel, me: Oid, message: &[u8]) -> Result<()> {
+    fn reply_twice(kernel: &mut Kernel, me: Oid, _badge: u64, message: &[u8]) -> Result<()> {
         let key = kernel.slot_key(me, 0)?;
         kernel.set_slot(me, 1, Some(key))?;
         kernel.reply(me, 0, message)?;
@@ -1733,7 +1829,12 @@ mod tests {
         assert_eq!(err, Error::ResumeConsumed);
     }
 
-    fn checkpoint_while_running(kernel: &mut Kernel, _me: Oid, _message: &[u8]) -> Result<()> {
+    fn checkpoint_while_running(
+        kernel: &mut Kernel,
+        _me: Oid,
+        _badge: u64,
+        _message: &[u8],
+    ) -> Result<()> {
         kernel.ensure_quiescent()
     }
 
