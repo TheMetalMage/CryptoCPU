@@ -151,7 +151,23 @@ fn proc_spec(
         meter_slot,
         start_slot,
         slots_slot,
+        recv_start: 1,
+        recv_len: 0,
+        recv_overwrite: false,
     }
+}
+
+fn with_range(mut spec: NewProcess, start: u8, len: u8, overwrite: bool) -> NewProcess {
+    spec.recv_start = start;
+    spec.recv_len = len;
+    spec.recv_overwrite = overwrite;
+    spec
+}
+
+fn range_ok(start: u8, len: u8) -> bool {
+    let start = usize::from(start);
+    let end = start + usize::from(len);
+    start != 0 && start < SLOT_COUNT && end <= SLOT_COUNT
 }
 
 fn image_of(kernel: &Kernel) -> Vec<u8> {
@@ -286,6 +302,9 @@ enum Body {
         program: u32,
         meter: Option<u128>,
         next_resume: u64,
+        recv_start: u8,
+        recv_len: u8,
+        recv_overwrite: bool,
         in_call: bool,
     },
     Bank {
@@ -377,6 +396,9 @@ enum Op {
         meter: Option<u8>,
         start: u8,
         slots: u8,
+        recv_start: u8,
+        recv_len: u8,
+        recv_overwrite: bool,
     },
     CreateSealers {
         actor: u8,
@@ -534,6 +556,9 @@ fn op_strategy() -> impl Strategy<Value = Op> {
                     meter,
                     start,
                     slots,
+                    recv_start: 1,
+                    recv_len: 0,
+                    recv_overwrite: false,
                 }
             }),
         (actor.clone(), slot.clone(), slot.clone(), slot.clone()).prop_map(
@@ -667,6 +692,9 @@ impl Model {
                     program: 0,
                     meter: None,
                     next_resume: 1,
+                    recv_start: 1,
+                    recv_len: 0,
+                    recv_overwrite: false,
                     in_call: false,
                 },
             },
@@ -743,7 +771,17 @@ impl Model {
                 meter,
                 start,
                 slots,
-            } => self.op_create_process(*actor, *bank, u64::from(*badge), *meter, *start, *slots),
+                recv_start,
+                recv_len,
+                recv_overwrite,
+            } => self.op_create_process(
+                *actor,
+                *bank,
+                u64::from(*badge),
+                *meter,
+                (*start, *slots),
+                (*recv_start, *recv_len, *recv_overwrite),
+            ),
             Op::CreateSealers {
                 actor,
                 bank,
@@ -1163,9 +1201,14 @@ impl Model {
         bank_slot: u8,
         badge: u64,
         meter_slot: Option<u8>,
-        start: u8,
-        slots_slot: u8,
+        place: (u8, u8),
+        recv: (u8, u8, bool),
     ) -> core::result::Result<(), ()> {
+        let (start, slots_slot) = place;
+        let (recv_start, recv_len, recv_overwrite) = recv;
+        if !range_ok(recv_start, recv_len) {
+            return Err(());
+        }
         self.idx(start)?;
         self.idx(slots_slot)?;
         if let Some(slot) = meter_slot {
@@ -1216,6 +1259,9 @@ impl Model {
                     program: 1,
                     meter,
                     next_resume: 1,
+                    recv_start,
+                    recv_len,
+                    recv_overwrite,
                     in_call: false,
                 },
             },
@@ -1556,37 +1602,57 @@ impl Model {
         Ok(keys)
     }
 
+    fn deposit_would_fail(
+        &self,
+        callee: u128,
+        wants_resume: bool,
+        passed: &[MKey],
+    ) -> core::result::Result<(u128, u8), ()> {
+        let (slots, recv_start, recv_len, recv_overwrite) = match self.objects.get(&callee) {
+            Some(Obj {
+                body:
+                    Body::Process {
+                        slots,
+                        recv_start,
+                        recv_len,
+                        recv_overwrite,
+                        ..
+                    },
+                ..
+            }) => (*slots, *recv_start, *recv_len, *recv_overwrite),
+            _ => return Err(()),
+        };
+        if passed.len() > usize::from(recv_len) {
+            return Err(());
+        }
+        if wants_resume && self.node_get(slots, 0)?.is_some() {
+            return Err(());
+        }
+        let base = usize::from(recv_start);
+        if !recv_overwrite {
+            for offset in 0..passed.len() {
+                if self.node_get(slots, base + offset)?.is_some() {
+                    return Err(());
+                }
+            }
+        }
+        Ok((slots, recv_start))
+    }
+
     fn deposit(
         &mut self,
         callee: u128,
         resume: Option<MKey>,
         passed: &[MKey],
     ) -> core::result::Result<(), ()> {
-        let start = usize::from(resume.is_some());
-        if start + passed.len() > SLOT_COUNT {
-            return Err(());
-        }
-        let slots = match self.objects.get(&callee) {
-            Some(Obj {
-                body: Body::Process { slots, .. },
-                ..
-            }) => *slots,
-            _ => return Err(()),
-        };
-        if resume.is_some() && self.node_get(slots, 0)?.is_some() {
-            return Err(());
-        }
-        for offset in 0..passed.len() {
-            if self.node_get(slots, start + offset)?.is_some() {
-                return Err(());
-            }
-        }
+        let (_slots, recv_start) = self.deposit_would_fail(callee, resume.is_some(), passed)?;
+        let base = usize::from(recv_start);
         if let Some(resume) = resume {
             self.set_slot_oid(callee, 0, Some(resume))?;
         }
         for (offset, key) in passed.iter().enumerate() {
             assert_monotone(key, key);
-            self.set_slot_oid(callee, start + offset, Some(*key))?;
+            self.set_slot_oid(callee, base + offset, Some(*key))?;
         }
         Ok(())
     }
@@ -1655,6 +1721,12 @@ impl Model {
             Ok(keys) => keys,
             Err(()) => return Err(()),
         };
+        if self
+            .deposit_would_fail(key.oid, wants_reply, &passed)
+            .is_err()
+        {
+            return Err(());
+        }
         let resume = if wants_reply {
             match self.begin_call(actor) {
                 Ok((nonce, alloc)) => Some(MKey {
@@ -1767,6 +1839,9 @@ fn assert_obj(oid: u128, object: &Object, model: &Obj) {
                 program,
                 meter,
                 next_resume,
+                recv_start,
+                recv_len,
+                recv_overwrite,
                 in_call,
             },
         ) => {
@@ -1779,6 +1854,12 @@ fn assert_obj(oid: u128, object: &Object, model: &Obj) {
                 "meter {oid:#x}"
             );
             assert_eq!(proc.next_resume, *next_resume, "resume counter {oid:#x}");
+            assert_eq!(proc.recv_start, *recv_start, "recv_start {oid:#x}");
+            assert_eq!(proc.recv_len, *recv_len, "recv_len {oid:#x}");
+            assert_eq!(
+                proc.recv_overwrite, *recv_overwrite,
+                "recv_overwrite {oid:#x}"
+            );
             assert_eq!(proc.call.is_some(), *in_call, "call frame {oid:#x}");
         }
         (
@@ -1981,17 +2062,25 @@ fn kernel_apply(kernel: &mut Kernel, actor: Oid, op: &Op) -> Result<()> {
             meter,
             start,
             slots,
+            recv_start,
+            recv_len,
+            recv_overwrite,
             ..
         } => kernel
             .create_process(
                 actor,
                 *bank as usize,
-                proc_spec(
-                    1,
-                    u64::from(*badge),
-                    meter.map(|slot| slot as usize),
-                    *start as usize,
-                    *slots as usize,
+                with_range(
+                    proc_spec(
+                        1,
+                        u64::from(*badge),
+                        meter.map(|slot| slot as usize),
+                        *start as usize,
+                        *slots as usize,
+                    ),
+                    *recv_start,
+                    *recv_len,
+                    *recv_overwrite,
                 ),
             )
             .map(|_| ()),
@@ -2203,6 +2292,9 @@ fn scripted_ops() -> Vec<(Op, bool)> {
                 meter: Some(6),
                 start: 10,
                 slots: 11,
+                recv_start: 1,
+                recv_len: 1,
+                recv_overwrite: false,
             },
             true,
         ),
@@ -2328,6 +2420,19 @@ fn probe_unauthorized(kernel: &mut Kernel, actor: Oid) {
 
 // --- regressions -----------------------------------------------------------
 
+fn slot_snapshot(kernel: &Kernel, actor: Oid) -> Vec<Option<crate::key::SlotView>> {
+    (0..SLOT_COUNT)
+        .map(|slot| kernel.describe_slot(actor, slot).unwrap())
+        .collect()
+}
+
+fn recv_of(kernel: &Kernel, actor: Oid) -> (u8, u8, bool) {
+    match kernel.objects.get(&actor) {
+        Some(Object::Process(proc)) => (proc.recv_start, proc.recv_len, proc.recv_overwrite),
+        other => panic!("expected a process, got {other:?}"),
+    }
+}
+
 #[test]
 fn t5_call_and_send_do_not_overwrite_occupied_slots() {
     let mut kernel = Kernel::boot(QUOTA);
@@ -2342,10 +2447,9 @@ fn t5_call_and_send_do_not_overwrite_occupied_slots() {
     kernel.create_page(root, 0, 4).unwrap();
     kernel.write_page(root, 4, 0, b"plant").unwrap();
 
-    assert_eq!(
-        kernel.send(root, 1, b"x", &[4]).unwrap_err(),
-        Error::SlotOccupied
-    );
+    let before = slot_snapshot(&kernel, service);
+    assert_eq!(kernel.send(root, 1, b"x", &[4]).unwrap_err(), Error::Bounds);
+    assert_eq!(slot_snapshot(&kernel, service), before);
     assert_eq!(kernel.read_page(service, 0, 0, 4).unwrap(), b"keep");
     assert_eq!(
         kernel.call(root, 1, b"ping", &[]).unwrap_err(),
@@ -2354,19 +2458,289 @@ fn t5_call_and_send_do_not_overwrite_occupied_slots() {
     assert_eq!(kernel.read_page(service, 0, 0, 4).unwrap(), b"keep");
 
     kernel.clear_slot(service, 0).unwrap();
-    kernel.store_key(root, 2, 1, 4).unwrap();
+    assert_eq!(kernel.call(root, 1, b"ping", &[]).unwrap(), b"ping");
+}
+
+#[test]
+fn default_receive_range_rejects_every_passed_key() {
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, adaptive);
+    let service = kernel
+        .create_process(root, 0, proc_spec(1, 1, None, 1, 2))
+        .unwrap();
+    assert_eq!(recv_of(&kernel, service), (1, 0, false));
+    kernel.create_page(root, 0, 3).unwrap();
+    let before = slot_snapshot(&kernel, service);
+    assert_eq!(kernel.send(root, 1, b"x", &[3]).unwrap_err(), Error::Bounds);
+    let many = vec![3usize; 16];
     assert_eq!(
-        kernel.send(root, 1, b"x", &[3, 4]).unwrap_err(),
+        kernel.send(root, 1, b"x", &many).unwrap_err(),
+        Error::Bounds
+    );
+    assert_eq!(slot_snapshot(&kernel, service), before);
+}
+
+#[test]
+fn send_does_not_lock_out_a_later_call() {
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, adaptive);
+    let blocked = kernel
+        .create_process(root, 0, proc_spec(1, 1, None, 1, 2))
+        .unwrap();
+    kernel.create_page(root, 0, 3).unwrap();
+    assert_eq!(
+        kernel.send(root, 1, b"hi", &[3]).unwrap_err(),
+        Error::Bounds
+    );
+    assert_eq!(kernel.call(root, 1, b"pong", &[]).unwrap(), b"pong");
+    assert!(kernel.describe_slot(blocked, 0).unwrap().is_none());
+
+    let ranged = kernel
+        .create_process(
+            root,
+            0,
+            with_range(proc_spec(1, 2, None, 4, 5), 1, 2, false),
+        )
+        .unwrap();
+    kernel.create_page(root, 0, 6).unwrap();
+    kernel.write_page(root, 6, 0, b"from-a").unwrap();
+    kernel.create_page(root, 0, 7).unwrap();
+    let before = slot_snapshot(&kernel, ranged);
+    kernel.send(root, 4, b"hi", &[6, 7]).unwrap();
+    assert!(kernel.describe_slot(ranged, 0).unwrap().is_none());
+    assert_eq!(kernel.read_page(ranged, 1, 0, 6).unwrap(), b"from-a");
+    assert_eq!(
+        kernel.describe_slot(ranged, 2).unwrap().unwrap().target,
+        kernel.describe_slot(root, 7).unwrap().unwrap().target
+    );
+    for (slot, previous) in before.iter().enumerate().skip(3) {
+        assert_eq!(
+            kernel.describe_slot(ranged, slot).unwrap(),
+            *previous,
+            "slot {slot}"
+        );
+    }
+    kernel.clear_slot(ranged, 1).unwrap();
+    kernel.clear_slot(ranged, 2).unwrap();
+    assert_eq!(kernel.call(root, 4, b"ok", &[]).unwrap(), b"ok");
+}
+
+#[test]
+fn receive_range_is_exactly_two_slots() {
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, adaptive);
+    let service = kernel
+        .create_process(
+            root,
+            0,
+            with_range(proc_spec(1, 1, None, 1, 2), 8, 2, false),
+        )
+        .unwrap();
+    for slot in 3..6 {
+        kernel.create_page(root, 0, slot).unwrap();
+    }
+    let before = slot_snapshot(&kernel, service);
+    assert_eq!(
+        kernel.send(root, 1, b"x", &[3, 4, 5]).unwrap_err(),
+        Error::Bounds
+    );
+    assert_eq!(slot_snapshot(&kernel, service), before);
+    kernel.send(root, 1, b"x", &[3, 4]).unwrap();
+    assert!(kernel.describe_slot(service, 0).unwrap().is_none());
+    assert_eq!(
+        kernel.describe_slot(service, 8).unwrap().unwrap().target,
+        kernel.describe_slot(root, 3).unwrap().unwrap().target
+    );
+    assert_eq!(
+        kernel.describe_slot(service, 9).unwrap().unwrap().target,
+        kernel.describe_slot(root, 4).unwrap().unwrap().target
+    );
+    for slot in (0..8).chain(10..SLOT_COUNT) {
+        assert!(kernel.describe_slot(service, slot).unwrap().is_none());
+    }
+
+    let strict = kernel
+        .create_process(
+            root,
+            0,
+            with_range(proc_spec(1, 3, None, 6, 7), 8, 2, false),
+        )
+        .unwrap();
+    kernel.create_page(root, 0, 10).unwrap();
+    kernel.write_page(root, 10, 0, b"priv").unwrap();
+    kernel.store_key(root, 7, 8, 10).unwrap();
+    assert_eq!(
+        kernel.send(root, 6, b"x", &[3]).unwrap_err(),
         Error::SlotOccupied
     );
-    assert!(kernel.describe_slot(service, 0).unwrap().is_none());
-    assert_eq!(kernel.read_page(service, 1, 0, 5).unwrap(), b"plant");
+    assert_eq!(kernel.read_page(strict, 8, 0, 4).unwrap(), b"priv");
 
-    kernel.clear_slot(service, 1).unwrap();
-    kernel.send(root, 1, b"x", &[3]).unwrap();
-    assert_eq!(kernel.read_page(service, 0, 0, 4).unwrap(), b"keep");
+    let loose = kernel
+        .create_process(
+            root,
+            0,
+            with_range(proc_spec(1, 4, None, 11, 12), 8, 2, true),
+        )
+        .unwrap();
+    kernel.store_key(root, 12, 8, 10).unwrap();
+    kernel.send(root, 11, b"x", &[3]).unwrap();
+    assert_eq!(
+        kernel.describe_slot(loose, 8).unwrap().unwrap().target,
+        kernel.describe_slot(root, 3).unwrap().unwrap().target
+    );
+    assert!(kernel.describe_slot(loose, 9).unwrap().is_none());
+}
+
+#[test]
+fn call_puts_resume_in_slot_zero_and_send_does_not() {
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, resume_then_consumed);
+    let service = kernel
+        .create_process(root, 0, proc_spec(1, 1, None, 1, 2))
+        .unwrap();
+    kernel.create_page(root, 0, 3).unwrap();
+    kernel.write_page(root, 3, 0, b"stay").unwrap();
+    kernel.store_key(root, 2, 0, 3).unwrap();
+    kernel.send(root, 1, b"send", &[]).unwrap();
+    assert_eq!(kernel.read_page(service, 0, 0, 4).unwrap(), b"stay");
     kernel.clear_slot(service, 0).unwrap();
-    assert_eq!(kernel.call(root, 1, b"ping", &[]).unwrap(), b"ping");
+    assert_eq!(
+        kernel.call(root, 1, b"call", &[]).unwrap_err(),
+        Error::ResumeConsumed
+    );
+}
+
+fn resume_then_consumed(kernel: &mut Kernel, me: Oid, _badge: u64, message: &[u8]) -> Result<()> {
+    if message == b"send" {
+        let slot = kernel.describe_slot(me, 0)?.expect("slot 0");
+        assert_ne!(slot.label, KeyLabel::Resume);
+        return Ok(());
+    }
+    assert_eq!(
+        kernel.describe_slot(me, 0)?.expect("resume").label,
+        KeyLabel::Resume
+    );
+    let key = kernel.slot_key(me, 0)?;
+    kernel.set_slot(me, 1, Some(key))?;
+    kernel.reply(me, 0, b"ok")?;
+    Err(kernel.reply(me, 1, b"again").unwrap_err())
+}
+
+#[test]
+fn failed_invoke_leaves_the_caller_ready() {
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, echo_reply);
+    kernel
+        .create_process(root, 0, proc_spec(1, 1, None, 1, 2))
+        .unwrap();
+    kernel.create_page(root, 0, 3).unwrap();
+    assert_eq!(
+        kernel.call(root, 1, b"no", &[3]).unwrap_err(),
+        Error::Bounds
+    );
+    assert_eq!(kernel.call(root, 1, b"yes", &[]).unwrap(), b"yes");
+}
+
+#[test]
+fn checkpoint_preserves_the_receive_range() {
+    let tmp = TmpDir::new("recv");
+    let mut store = Store::open(&tmp.0).unwrap();
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    let service = kernel
+        .create_process(root, 0, with_range(proc_spec(1, 9, None, 1, 2), 8, 2, true))
+        .unwrap();
+    kernel.set_receive_range(service, 4, 3).unwrap();
+    assert_eq!(recv_of(&kernel, service), (4, 3, true));
+    kernel.checkpoint(&mut store).unwrap();
+    let restored = Kernel::recover(&store).unwrap();
+    assert_eq!(recv_of(&restored, service), (4, 3, true));
+
+    let mut image = kernel.encode_image(1).unwrap();
+    image[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let body_len = image.len() - 4;
+    let sum = crate::ser::crc32(&image[..body_len]);
+    image[body_len..].copy_from_slice(&sum.to_le_bytes());
+    match Kernel::decode_image(&image) {
+        Err(Error::CheckpointCorrupt("bad version")) => {}
+        Err(err) => panic!("unexpected {err}"),
+        Ok(_) => panic!("unknown image version was accepted"),
+    }
+}
+
+proptest! {
+    #![proptest_config(in_memory_config())]
+    #[test]
+    fn private_slot_is_unchanged_by_random_delivery(pass_len in 0usize..17, held in 1usize..5) {
+        let mut kernel = Kernel::boot(QUOTA);
+        let root = kernel.root();
+        kernel.register_program(1, adaptive);
+        let service = kernel
+            .create_process(root, 0, with_range(proc_spec(1, 1, None, 6, 7), 8, 2, false))
+            .unwrap();
+        kernel.create_page(root, 0, 8).unwrap();
+        kernel.write_page(root, 8, 0, b"priv").unwrap();
+        kernel.store_key(root, 7, 5, 8).unwrap();
+        kernel.clear_slot(root, 8).unwrap();
+        for index in 0..held {
+            kernel.create_page(root, 0, 1 + index).unwrap();
+        }
+        let before = slot_snapshot(&kernel, service);
+        let pass: Vec<usize> = (0..pass_len).map(|index| 1 + (index % held)).collect();
+        let result = kernel.send(root, 6, b"x", &pass);
+        let after = slot_snapshot(&kernel, service);
+        prop_assert_eq!(after[5], before[5]);
+        if pass_len > 2 {
+            prop_assert_eq!(result.unwrap_err(), Error::Bounds);
+            prop_assert_eq!(after, before);
+        } else {
+            result.unwrap();
+            for slot in 0..SLOT_COUNT {
+                if (8..8 + pass_len).contains(&slot) {
+                    continue;
+                }
+                prop_assert_eq!(after[slot], before[slot]);
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_receive_ranges_are_rejected() {
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    let service = kernel
+        .create_process(root, 0, proc_spec(1, 1, None, 1, 2))
+        .unwrap();
+    for (start, len) in [(0, 0), (0, 1), (0, 4), (15, 2), (1, 16), (16, 0)] {
+        assert_eq!(
+            kernel.set_receive_range(service, start, len).unwrap_err(),
+            Error::Bounds,
+            "start {start} len {len}"
+        );
+    }
+    assert_eq!(recv_of(&kernel, service), (1, 0, false));
+    kernel.set_receive_range(service, 1, 15).unwrap();
+    kernel.set_receive_range(service, 8, 2).unwrap();
+    assert_eq!(recv_of(&kernel, service), (8, 2, false));
+    assert_eq!(
+        kernel
+            .create_process(
+                root,
+                0,
+                with_range(proc_spec(1, 1, None, 3, 4), 0, 1, false)
+            )
+            .unwrap_err(),
+        Error::Bounds
+    );
+    kernel.set_receive_range(root, 2, 1).unwrap();
+    assert_eq!(recv_of(&kernel, service), (8, 2, false));
+    assert_eq!(recv_of(&kernel, root), (2, 1, false));
 }
 
 #[test]

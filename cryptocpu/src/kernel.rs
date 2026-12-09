@@ -26,7 +26,16 @@ pub struct NewProcess {
     pub meter_slot: Option<usize>,
     pub start_slot: usize,
     pub slots_slot: usize,
+    /// First slot that may receive passed keys. Must not be 0.
+    pub recv_start: u8,
+    /// How many passed keys this process accepts. Zero accepts none.
+    pub recv_len: u8,
+    /// When false, delivery fails if a slot in the receive range is occupied.
+    pub recv_overwrite: bool,
 }
+
+/// Image codec version. Process records include the receive range.
+const IMAGE_VERSION: u32 = 2;
 
 const MAX_JOURNAL_PAYLOAD: usize = 64 * 1024;
 
@@ -79,6 +88,9 @@ impl Kernel {
                 program: 0,
                 meter: None,
                 next_resume: 1,
+                recv_start: 1,
+                recv_len: 0,
+                recv_overwrite: false,
                 call: None,
             }),
         );
@@ -238,6 +250,7 @@ impl Kernel {
         bank_slot: usize,
         spec: NewProcess,
     ) -> Result<Oid> {
+        check_receive_range(spec.recv_start, spec.recv_len)?;
         idx(spec.start_slot)?;
         idx(spec.slots_slot)?;
         if let Some(slot) = spec.meter_slot {
@@ -273,6 +286,9 @@ impl Kernel {
                 program: spec.program,
                 meter,
                 next_resume: 1,
+                recv_start: spec.recv_start,
+                recv_len: spec.recv_len,
+                recv_overwrite: spec.recv_overwrite,
                 call: None,
             })
         }) {
@@ -301,6 +317,26 @@ impl Kernel {
             return Err(err);
         }
         Ok(proc)
+    }
+
+    /// Sets the calling domain's receive range.
+    ///
+    /// Only `actor`'s own process is updated. A client cannot change another
+    /// process's range; the other process's slot node does not hold these fields.
+    pub fn set_receive_range(&mut self, actor: Oid, start: u8, len: u8) -> Result<()> {
+        check_receive_range(start, len)?;
+        match self.objects.get_mut(&actor) {
+            Some(Object::Process(proc)) => {
+                proc.recv_start = start;
+                proc.recv_len = len;
+                Ok(())
+            }
+            Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
+            Some(_) => Err(Error::WrongType {
+                expected: "process",
+            }),
+            None => Err(Error::MissingObject),
+        }
     }
 
     pub fn create_sealer_pair(
@@ -867,6 +903,8 @@ impl Kernel {
             }
         };
         let passed = self.collect_pass(actor, pass)?;
+        // Reject a bad delivery before opening a call frame or running the program.
+        self.check_deposit(key.oid, wants_reply, &passed)?;
         let resume = if wants_reply {
             let (nonce, alloc) = self.begin_call(actor)?;
             Some(Key {
@@ -918,29 +956,57 @@ impl Kernel {
         Ok(keys)
     }
 
-    /// Places the resume key (call only, slot 0) and passed keys into the callee.
+    /// Checks delivery without writing.
     ///
-    /// Every destination slot must be empty. An occupied slot is left as it was,
-    /// and nothing is deposited.
-    fn deposit(&mut self, callee: Oid, resume: Option<Key>, passed: &[Key]) -> Result<()> {
-        let start = usize::from(resume.is_some());
-        if start + passed.len() > SLOT_COUNT {
+    /// Slot 0 is reserved for the resume key and is written only by `call`.
+    /// Passed keys land only in the callee's receive range. Too many keys is
+    /// `Bounds`. An occupied slot in that range is `SlotOccupied` unless the
+    /// callee set `recv_overwrite`.
+    fn check_deposit(&self, callee: Oid, wants_resume: bool, passed: &[Key]) -> Result<()> {
+        let (recv_start, recv_len, recv_overwrite) = self.receive_spec(callee)?;
+        if passed.len() > usize::from(recv_len) {
             return Err(Error::Bounds);
         }
         let slots = self.slots_of(callee)?;
-        if resume.is_some() && self.node_slot(slots, 0)?.is_some() {
+        if wants_resume && self.node_slot(slots, 0)?.is_some() {
             return Err(Error::SlotOccupied);
         }
-        for offset in 0..passed.len() {
-            if self.node_slot(slots, start + offset)?.is_some() {
-                return Err(Error::SlotOccupied);
+        if !recv_overwrite {
+            let base = usize::from(recv_start);
+            for offset in 0..passed.len() {
+                if self.node_slot(slots, base + offset)?.is_some() {
+                    return Err(Error::SlotOccupied);
+                }
             }
         }
+        Ok(())
+    }
+
+    fn receive_spec(&self, callee: Oid) -> Result<(u8, u8, bool)> {
+        match self.objects.get(&callee) {
+            Some(Object::Process(proc)) => {
+                Ok((proc.recv_start, proc.recv_len, proc.recv_overwrite))
+            }
+            Some(Object::Tombstone { .. }) => Err(Error::StaleKey),
+            Some(_) => Err(Error::WrongType {
+                expected: "process",
+            }),
+            None => Err(Error::MissingObject),
+        }
+    }
+
+    /// Writes a delivery that [`check_deposit`](Self::check_deposit) already accepted.
+    ///
+    /// On failure no further slot is written. The caller aborts an open call frame.
+    fn deposit(&mut self, callee: Oid, resume: Option<Key>, passed: &[Key]) -> Result<()> {
+        self.check_deposit(callee, resume.is_some(), passed)?;
+        let (recv_start, _, _) = self.receive_spec(callee)?;
         if let Some(resume) = resume {
             self.set_slot(callee, 0, Some(resume))?;
         }
+        let base = usize::from(recv_start);
         for (offset, key) in passed.iter().enumerate() {
-            self.set_slot(callee, start + offset, Some(*key))?;
+            self.set_slot(callee, base + offset, Some(*key))?;
         }
         Ok(())
     }
@@ -1283,7 +1349,7 @@ impl Kernel {
     fn encode_image(&self, generation: u64) -> Result<Vec<u8>> {
         let mut w = Writer::new();
         w.bytes(b"CCPU");
-        w.u32(1);
+        w.u32(IMAGE_VERSION);
         w.u64(generation);
         w.u128(self.next_oid);
         w.u64(self.next_brand);
@@ -1316,7 +1382,7 @@ impl Kernel {
             return Err(Error::CheckpointCorrupt("bad magic"));
         }
         let version = r.u32()?;
-        if version != 1 {
+        if version != IMAGE_VERSION {
             return Err(Error::CheckpointCorrupt("bad version"));
         }
         let generation = r.u64()?;
@@ -1341,6 +1407,17 @@ impl Kernel {
             root,
             programs: BTreeMap::new(),
         })
+    }
+}
+
+fn check_receive_range(start: u8, len: u8) -> Result<()> {
+    let start = usize::from(start);
+    let len = usize::from(len);
+    let end = start.checked_add(len).ok_or(Error::Bounds)?;
+    if start == 0 || start >= SLOT_COUNT || end > SLOT_COUNT {
+        Err(Error::Bounds)
+    } else {
+        Ok(())
     }
 }
 
@@ -1488,6 +1565,9 @@ fn write_object(w: &mut Writer, object: &Object) {
                 None => w.u8(0),
             }
             w.u64(proc.next_resume);
+            w.u8(proc.recv_start);
+            w.u8(proc.recv_len);
+            w.u8(u8::from(proc.recv_overwrite));
             match &proc.call {
                 None => w.u8(0),
                 Some(call) => {
@@ -1599,6 +1679,9 @@ fn read_object(r: &mut Reader<'_>) -> Result<Object> {
                 None
             };
             let next_resume = r.u64()?;
+            let recv_start = r.u8()?;
+            let recv_len = r.u8()?;
+            let recv_overwrite = r.u8()? == 1;
             let call = if r.u8()? == 1 {
                 let nonce = r.u64()?;
                 let consumed = r.u8()? == 1;
@@ -1622,6 +1705,9 @@ fn read_object(r: &mut Reader<'_>) -> Result<Object> {
                 program,
                 meter,
                 next_resume,
+                recv_start,
+                recv_len,
+                recv_overwrite,
                 call,
             }))
         }
@@ -1822,6 +1908,9 @@ mod tests {
                     meter_slot: None,
                     start_slot: 1,
                     slots_slot: 2,
+                    recv_start: 1,
+                    recv_len: 0,
+                    recv_overwrite: false,
                 },
             )
             .unwrap();
@@ -1853,6 +1942,9 @@ mod tests {
                     meter_slot: None,
                     start_slot: 1,
                     slots_slot: 2,
+                    recv_start: 1,
+                    recv_len: 0,
+                    recv_overwrite: false,
                 },
             )
             .unwrap();
