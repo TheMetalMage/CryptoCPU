@@ -35,11 +35,21 @@ fn scratch(name: &str) -> PathBuf {
     path
 }
 
-fn echo(kernel: &mut Kernel, me: cryptocpu::Oid, message: &[u8]) -> cryptocpu::Result<()> {
+fn echo(
+    kernel: &mut Kernel,
+    me: cryptocpu::Oid,
+    _badge: u64,
+    message: &[u8],
+) -> cryptocpu::Result<()> {
     kernel.reply(me, 0, message)
 }
 
-fn silent(_kernel: &mut Kernel, _me: cryptocpu::Oid, _message: &[u8]) -> cryptocpu::Result<()> {
+fn silent(
+    _kernel: &mut Kernel,
+    _me: cryptocpu::Oid,
+    _badge: u64,
+    _message: &[u8],
+) -> cryptocpu::Result<()> {
     Ok(())
 }
 

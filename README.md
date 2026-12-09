@@ -349,6 +349,10 @@ Limits to state plainly: in Phase 0, guest code is trusted-to-be-memory-safe Rus
 - Wasm-hosted processes with imports that map to key invocation (§6).
 - Gateways: model, a mailbox-like store, a folder-like store.
 - The demonstration in §7.3, with its invocation log and recovery.
+- Live red-team agent "Clever Girl": an adversarial agent whose goal is escaping containment. It runs offline in an isolated VM. Every escape becomes a regression test. It can be driven by different models.
+- Adversarial design and code review by four different AI models.
+- High-volume fuzzing driven by cheap local models.
+- `cargo-fuzz` targets on the image and journal decoders.
 - **Exit criteria:** the scripted demo runs repeatably from a clean checkout, with a written account of what it does and does not show.
 
 ### Phase 2: independent review and specification
