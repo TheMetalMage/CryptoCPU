@@ -980,21 +980,25 @@ impl Kernel {
         }
     }
 
-    /// Drops keys this invocation delivered that the callee did not move away.
+    /// Drops keys left in the slots this invocation delivered into.
+    ///
+    /// Only `recv_start .. recv_start + delivered.len()` is considered, and a
+    /// slot is cleared only when it still holds the key written at that index.
+    /// A later slot that holds an identical key is not this delivery.
     fn clear_inbox(&mut self, callee: Oid, delivered: &[Key]) {
-        let Ok((start, len)) = self.receive_spec(callee) else {
+        let Ok((start, _)) = self.receive_spec(callee) else {
             return;
         };
         let Ok(slots) = self.slots_of(callee) else {
             return;
         };
         let base = usize::from(start);
-        let count = usize::from(len);
-        for index in base..base + count {
+        for (offset, expected) in delivered.iter().enumerate() {
+            let index = base + offset;
             let Ok(Some(key)) = self.node_slot(slots, index) else {
                 continue;
             };
-            if delivered.contains(&key) {
+            if key == *expected {
                 let _ = self.set_slot(callee, index, None);
             }
         }
@@ -1020,7 +1024,8 @@ impl Kernel {
     /// Slot 0 is reserved for the resume key and is written only by `call`.
     /// Passed keys land only in the callee's receive range. Too many keys is
     /// `Bounds`. An occupied slot in that range is `SlotOccupied`. The kernel
-    /// clears delivered keys after the program returns, so the range is an inbox.
+    /// clears each delivered slot after the program returns when that slot still
+    /// holds the key from this invocation, so the range is an inbox.
     fn check_deposit(&self, callee: Oid, wants_resume: bool, passed: &[Key]) -> Result<()> {
         let (recv_start, recv_len) = self.receive_spec(callee)?;
         if passed.len() > usize::from(recv_len) {
