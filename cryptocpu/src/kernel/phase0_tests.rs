@@ -3704,6 +3704,139 @@ fn c1_crash_at_each_checkpoint_write_boundary() {
     }
 }
 
+#[test]
+fn crash_after_snapshot_rename_keeps_the_previous_commit() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("after-snap");
+    mark(&mut kernel, root, b"v2");
+    store.inject_fault(FaultPoint::AfterSnapshotRename);
+    assert_eq!(
+        kernel.checkpoint(&mut store).unwrap_err(),
+        Error::FaultInjected
+    );
+    assert!(tmp.0.join("gen-2.bin").is_file());
+    let restored = Kernel::recover(&store).unwrap();
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v1");
+    assert_eq!(restored.committed_generation(), 1);
+}
+
+#[test]
+fn journal_append_faults_match_the_bytes_on_disk() {
+    for fault in [
+        FaultPoint::BeforeJournalWrite,
+        FaultPoint::BeforeJournalFsync,
+        FaultPoint::AfterJournalFsync,
+    ] {
+        let (_tmp, mut store, mut kernel, root) = journal_ready("journal-fault");
+        kernel.journal_note(root, 1, b"kept", &mut store).unwrap();
+        store.inject_fault(fault);
+        assert_eq!(
+            kernel
+                .journal_note(root, 1, b"next", &mut store)
+                .unwrap_err(),
+            Error::FaultInjected
+        );
+        assert_eq!(
+            kernel.journal_notes(root, 1).unwrap(),
+            vec![b"kept".to_vec()]
+        );
+        let scan = crate::ser::scan_journal(&store.read_journal().unwrap()).unwrap();
+        let restored = Kernel::recover(&store).unwrap();
+        let notes = restored.journal_notes(root, 1).unwrap();
+        if scan.frames.len() >= 2 {
+            assert_eq!(notes, vec![b"kept".to_vec(), b"next".to_vec()]);
+        } else {
+            assert_eq!(notes, vec![b"kept".to_vec()]);
+        }
+    }
+}
+
+#[test]
+fn journal_magic_without_a_frame_recovers_no_notes() {
+    let (_tmp, mut store, mut kernel, root) = journal_ready("journal-magic");
+    store.inject_fault(FaultPoint::AfterJournalMagic);
+    assert_eq!(
+        kernel
+            .journal_note(root, 1, b"nope", &mut store)
+            .unwrap_err(),
+        Error::FaultInjected
+    );
+    assert!(kernel.journal_notes(root, 1).unwrap().is_empty());
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert!(restored.journal_notes(root, 1).unwrap().is_empty());
+    assert!(report.dropped_journal.is_none());
+    assert_eq!(report.ignored_tail, 0);
+}
+
+#[test]
+fn auth_magic_without_a_frame_does_not_revoke() {
+    let (_tmp, mut store, mut kernel, root) = checkpoint_pair("auth-magic");
+    kernel.create_forwarder(root, 0, 1, 2).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    store.inject_fault(FaultPoint::AfterAuthMagic);
+    assert_eq!(
+        kernel.disable_forwarder(root, 2, &mut store).unwrap_err(),
+        Error::FaultInjected
+    );
+    assert_eq!(kernel.read_page(root, 2, 0, 2).unwrap(), b"v1");
+    let restored = Kernel::recover(&store).unwrap();
+    assert_eq!(restored.read_page(root, 2, 0, 2).unwrap(), b"v1");
+}
+
+#[test]
+fn auth_rewrite_crash_keeps_the_checkpointed_revocation() {
+    let (_tmp, mut store, mut kernel, root) = checkpoint_pair("auth-rewrite");
+    kernel.create_forwarder(root, 0, 1, 2).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    kernel.disable_forwarder(root, 2, &mut store).unwrap();
+    store.inject_fault(FaultPoint::DuringAuthRewrite);
+    let generation = kernel.checkpoint(&mut store).unwrap();
+    let warning = store.take_retention_warning().expect("rewrite warning");
+    assert!(warning.contains("injected"), "{warning}");
+    assert!(store.read_auth().unwrap().is_empty());
+    let restored = Kernel::recover(&store).unwrap();
+    assert_eq!(restored.committed_generation(), generation);
+    assert_eq!(
+        restored.read_page(root, 2, 0, 2).unwrap_err(),
+        Error::Revoked
+    );
+}
+
+#[test]
+fn successful_auth_rewrite_keeps_revocation_in_the_image() {
+    let (_tmp, mut store, mut kernel, root) = checkpoint_pair("auth-kept");
+    kernel.create_forwarder(root, 0, 1, 2).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    kernel.disable_forwarder(root, 2, &mut store).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    assert!(store.take_retention_warning().is_none());
+    let scan = crate::ser::scan_auth(&store.read_auth().unwrap()).unwrap();
+    assert!(scan.frames.is_empty());
+    assert!(scan.dropped.is_none());
+    let restored = Kernel::recover(&store).unwrap();
+    assert_eq!(
+        restored.read_page(root, 2, 0, 2).unwrap_err(),
+        Error::Revoked
+    );
+}
+
+#[test]
+fn retention_dir_sync_crash_keeps_the_new_commit() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("retain-sync");
+    mark(&mut kernel, root, b"v2");
+    kernel.checkpoint(&mut store).unwrap();
+    mark(&mut kernel, root, b"v3");
+    kernel.checkpoint(&mut store).unwrap();
+    mark(&mut kernel, root, b"v4");
+    store.inject_fault(FaultPoint::BeforeRetentionDirSync);
+    let generation = kernel.checkpoint(&mut store).unwrap();
+    assert!(store.take_retention_warning().is_some());
+    assert!(tmp.0.join(format!("gen-{generation}.bin")).is_file());
+    assert!(!tmp.0.join("gen-1.bin").is_file());
+    let restored = Kernel::recover(&store).unwrap();
+    assert_eq!(restored.committed_generation(), generation);
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v4");
+}
+
 fn saved_images(dir: &Path) -> (Vec<u8>, Vec<u8>) {
     (
         fs::read(dir.join("gen-1.bin")).unwrap(),

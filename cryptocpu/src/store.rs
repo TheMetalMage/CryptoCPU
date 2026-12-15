@@ -20,6 +20,8 @@ pub enum FaultPoint {
     BeforeSnapshotRename,
     /// The generation file is published, but the commit record is not.
     BeforeCommitRename,
+    /// `gen-N.bin` has been renamed into place, and the directory is not yet synced.
+    AfterSnapshotRename,
     /// `COMMIT` names the new generation, but the directory is not yet synced.
     AfterCommitRename,
     /// The generation file is left truncated to `at` bytes and is not published.
@@ -32,6 +34,20 @@ pub enum FaultPoint {
     BeforeAuthFsync,
     /// The authority file is synced, and the directory is not.
     AfterAuthFsync,
+    /// A new `auth.log` has its magic, and the first frame is not written.
+    AfterAuthMagic,
+    /// `auth.log` has been truncated for rewrite, and the replacement is not written.
+    DuringAuthRewrite,
+    /// The journal record is not written.
+    BeforeJournalWrite,
+    /// A new journal has its magic, and the first frame is not written.
+    AfterJournalMagic,
+    /// The journal bytes are in the file, and the file is not yet synced.
+    BeforeJournalFsync,
+    /// The journal file is synced, and the directory is not.
+    AfterJournalFsync,
+    /// Old generation files were unlinked, and the directory is not yet synced.
+    BeforeRetentionDirSync,
 }
 
 /// One image recovery refused before it found a usable generation.
@@ -104,6 +120,10 @@ impl Store {
             return Err(Error::FaultInjected);
         }
         fs::rename(&partial, &published).map_err(error::io)?;
+        if self.fault == Some(FaultPoint::AfterSnapshotRename) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
+        }
         sync_dir(&self.dir)?;
 
         let mut commit = Vec::new();
@@ -222,6 +242,10 @@ impl Store {
     }
 
     pub(crate) fn append_journal(&mut self, payload: &[u8]) -> Result<()> {
+        if self.fault == Some(FaultPoint::BeforeJournalWrite) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
+        }
         let path = self.dir.join("JOURNAL.log");
         let existing = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let mut file = fs::OpenOptions::new()
@@ -232,9 +256,21 @@ impl Store {
         if existing == 0 {
             file.write_all(crate::ser::JOURNAL_MAGIC)
                 .map_err(error::io)?;
+            if self.fault == Some(FaultPoint::AfterJournalMagic) {
+                self.fault = None;
+                return Err(Error::FaultInjected);
+            }
         }
         file.write_all(payload).map_err(error::io)?;
+        if self.fault == Some(FaultPoint::BeforeJournalFsync) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
+        }
         file.sync_all().map_err(error::io)?;
+        if self.fault == Some(FaultPoint::AfterJournalFsync) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
+        }
         sync_dir(&self.dir)?;
         Ok(())
     }
@@ -262,6 +298,10 @@ impl Store {
             .map_err(error::io)?;
         if existing == 0 {
             file.write_all(crate::ser::AUTH_MAGIC).map_err(error::io)?;
+            if self.fault == Some(FaultPoint::AfterAuthMagic) {
+                self.fault = None;
+                return Err(Error::FaultInjected);
+            }
         }
         file.write_all(payload).map_err(error::io)?;
         if self.fault == Some(FaultPoint::BeforeAuthFsync) {
@@ -303,6 +343,10 @@ impl Store {
             }
         }
         let mut file = File::create(&path).map_err(error::io)?;
+        if self.fault == Some(FaultPoint::DuringAuthRewrite) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
+        }
         file.write_all(crate::ser::AUTH_MAGIC).map_err(error::io)?;
         file.write_all(&kept).map_err(error::io)?;
         file.sync_all().map_err(error::io)?;
@@ -375,6 +419,10 @@ impl Store {
             if name.ends_with(".partial") {
                 fs::remove_file(entry.path()).map_err(error::io)?;
             }
+        }
+        if self.fault == Some(FaultPoint::BeforeRetentionDirSync) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
         }
         sync_dir(&self.dir)?;
         Ok(())
