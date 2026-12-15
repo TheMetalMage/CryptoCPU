@@ -38,6 +38,8 @@ pub enum FaultPoint {
     AfterAuthMagic,
     /// `auth.log` has been truncated for rewrite, and the replacement is not written.
     DuringAuthRewrite,
+    /// `auth.log` was truncated and only the first `at` bytes of `AUT1` were written.
+    TornAuthHeader { at: usize },
     /// The journal record is not written.
     BeforeJournalWrite,
     /// A new journal has its magic, and the first frame is not written.
@@ -345,6 +347,15 @@ impl Store {
         let mut file = File::create(&path).map_err(error::io)?;
         if self.fault == Some(FaultPoint::DuringAuthRewrite) {
             self.fault = None;
+            return Err(Error::FaultInjected);
+        }
+        if let Some(FaultPoint::TornAuthHeader { at }) = self.fault {
+            self.fault = None;
+            let n = at.min(crate::ser::AUTH_MAGIC.len());
+            if n > 0 && n < crate::ser::AUTH_MAGIC.len() {
+                file.write_all(&crate::ser::AUTH_MAGIC[..n])
+                    .map_err(error::io)?;
+            }
             return Err(Error::FaultInjected);
         }
         file.write_all(crate::ser::AUTH_MAGIC).map_err(error::io)?;
