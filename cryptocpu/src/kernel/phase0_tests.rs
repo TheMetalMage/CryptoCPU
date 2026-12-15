@@ -109,6 +109,14 @@ fn resume_driver(kernel: &mut Kernel, me: Oid, _badge: u64, message: &[u8]) -> R
             assert_eq!(kernel.reply(me, 1, b"again").unwrap_err(), Error::EmptySlot);
             Ok(())
         }
+        8 => {
+            assert_eq!(
+                kernel.fetch_key(me, 7, 0, 5).unwrap_err(),
+                Error::NotCopyable
+            );
+            assert!(kernel.describe_slot(me, 5)?.is_none());
+            kernel.reply(me, 0, b"once")
+        }
         _ => kernel.reply(me, 0, b"once"),
     }
 }
@@ -1453,6 +1461,9 @@ impl Model {
             };
             slots[index].ok_or(())?
         };
+        if matches!(stored.kind, MKind::Resume { .. }) {
+            return Err(());
+        }
         let derived = if rights == DataRights::Sense {
             stored.as_sensory()
         } else {
@@ -1688,7 +1699,6 @@ impl Model {
         pass: &[u8],
         wants_reply: bool,
     ) -> core::result::Result<(), ()> {
-        self.charge_meter(actor)?;
         let key = match self.resolve(match self.slot_key(actor, slot) {
             Ok(key) => key,
             Err(()) => return Err(()),
@@ -1706,6 +1716,7 @@ impl Model {
             Body::Process { program, .. } => program,
             _ => return Err(()),
         };
+        self.charge_meter(actor)?;
         let passed = match self.collect_pass(actor, pass) {
             Ok(keys) => keys,
             Err(()) => return Err(()),
@@ -3584,7 +3595,7 @@ proptest! {
     }
 
     #[test]
-    fn p10_resume_keys_are_one_shot(actions in prop::collection::vec(0u8..8, 1..20)) {
+    fn p10_resume_keys_are_one_shot(actions in prop::collection::vec(0u8..9, 1..20)) {
         let mut kernel = Kernel::boot(QUOTA);
         let root = kernel.root();
         kernel.register_program(1, resume_driver);
@@ -3602,6 +3613,7 @@ proptest! {
         kernel.store_key(root, 2, 3, 4).unwrap();
         kernel.store_key(root, 2, 4, 5).unwrap();
         kernel.store_key(root, 2, 6, 7).unwrap();
+        kernel.store_key(root, 2, 7, 2).unwrap();
         for action in actions {
             let reply = kernel.call(root, 1, &[action], &[]).unwrap();
             let expect: &[u8] = if action == 7 { b"moved" } else { b"once" };
@@ -3620,6 +3632,145 @@ proptest! {
 
 fn mark(kernel: &mut Kernel, root: Oid, bytes: &[u8]) {
     kernel.write_page(root, 1, 0, bytes).unwrap();
+}
+
+fn guest_fails(_kernel: &mut Kernel, _me: Oid, _badge: u64, _message: &[u8]) -> Result<()> {
+    Err(Error::InsufficientRights)
+}
+
+fn fetch_resume_program(kernel: &mut Kernel, me: Oid, _badge: u64, _message: &[u8]) -> Result<()> {
+    assert_eq!(
+        kernel.fetch_key(me, 2, 0, 3).unwrap_err(),
+        Error::NotCopyable
+    );
+    assert!(kernel.describe_slot(me, 3)?.is_none());
+    assert_eq!(
+        kernel.fetch_key(me, 4, 0, 3).unwrap_err(),
+        Error::NotCopyable
+    );
+    assert!(kernel.describe_slot(me, 3)?.is_none());
+    kernel.reply(me, 0, b"ok")
+}
+
+#[test]
+fn fetch_key_does_not_copy_a_resume_key() {
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, fetch_resume_program);
+    kernel
+        .create_process(root, 0, proc_spec(1, 1, None, 1, 2))
+        .unwrap();
+    kernel.copy_key(root, 2, 8, Weaken::Sense).unwrap();
+    kernel.store_key(root, 2, 2, 2).unwrap();
+    kernel.store_key(root, 2, 4, 8).unwrap();
+    assert_eq!(kernel.call(root, 1, b"", &[]).unwrap(), b"ok");
+    assert_eq!(
+        kernel.reply(root, 0, b"x").unwrap_err(),
+        Error::WrongType { expected: "resume" }
+    );
+}
+
+#[test]
+fn authority_rejection_does_not_spend_the_meter() {
+    let tmp = TmpDir::new("meter-free");
+    let mut store = Store::open(&tmp.0).unwrap();
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, echo_reply);
+    kernel.create_meter(root, 0, 1, 4).unwrap();
+    let agent = kernel
+        .create_process(root, 0, proc_spec(1, 1, Some(4), 1, 2))
+        .unwrap();
+    kernel
+        .create_process(root, 0, proc_spec(1, 2, None, 5, 6))
+        .unwrap();
+    kernel.store_key(root, 2, 3, 5).unwrap();
+    kernel.create_page(root, 0, 7).unwrap();
+    kernel.store_key(root, 2, 8, 7).unwrap();
+    kernel.create_forwarder(root, 0, 5, 9).unwrap();
+    kernel.store_key(root, 2, 9, 9).unwrap();
+    kernel.disable_forwarder(root, 9, &mut store).unwrap();
+
+    assert_eq!(
+        kernel.call(agent, 0, b"a", &[]).unwrap_err(),
+        Error::EmptySlot
+    );
+    assert_eq!(
+        kernel.send(agent, 0, b"a", &[]).unwrap_err(),
+        Error::EmptySlot
+    );
+    assert_eq!(
+        kernel.call(agent, 8, b"a", &[]).unwrap_err(),
+        Error::WrongType { expected: "start" }
+    );
+    assert_eq!(
+        kernel.call(agent, 9, b"a", &[]).unwrap_err(),
+        Error::Revoked
+    );
+    assert_eq!(kernel.call(agent, 3, b"a", &[]).unwrap(), b"a");
+    assert_eq!(
+        kernel.call(agent, 3, b"b", &[]).unwrap_err(),
+        Error::MeterExhausted
+    );
+}
+
+#[test]
+fn authorized_call_that_fails_later_spends_the_meter() {
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, guest_fails);
+    kernel.create_meter(root, 0, 2, 4).unwrap();
+    let agent = kernel
+        .create_process(root, 0, proc_spec(1, 1, Some(4), 1, 2))
+        .unwrap();
+    kernel
+        .create_process(root, 0, proc_spec(1, 2, None, 5, 6))
+        .unwrap();
+    kernel.store_key(root, 2, 3, 5).unwrap();
+    kernel.create_page(root, 0, 7).unwrap();
+    kernel.store_key(root, 2, 8, 7).unwrap();
+
+    assert_eq!(
+        kernel.send(agent, 3, b"a", &[8]).unwrap_err(),
+        Error::Bounds
+    );
+    assert_eq!(
+        kernel.call(agent, 3, b"b", &[]).unwrap_err(),
+        Error::InsufficientRights
+    );
+    assert_eq!(
+        kernel.call(agent, 3, b"c", &[]).unwrap_err(),
+        Error::MeterExhausted
+    );
+}
+
+#[test]
+fn torn_journal_header_recovers_the_checkpoint() {
+    let (tmp, store, _kernel, root) = checkpoint_pair("torn-jrn");
+    let path = tmp.0.join("JOURNAL.log");
+    let header = crate::ser::JOURNAL_MAGIC;
+    for n in 0..header.len() {
+        fs::write(&path, &header[..n]).unwrap();
+        let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+        assert_eq!(
+            restored.read_page(root, 1, 0, 2).unwrap(),
+            b"v1",
+            "prefix length {n}"
+        );
+        let expect_tail = if n == 0 { 0 } else { n as u64 };
+        assert_eq!(report.ignored_tail, expect_tail, "prefix length {n}");
+        assert!(report.dropped_journal.is_none(), "prefix length {n}");
+    }
+    fs::write(&path, b"JR\0\0").unwrap();
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v1");
+    assert_eq!(report.ignored_tail, 4);
+    fs::write(&path, b"XXXX").unwrap();
+    match Kernel::recover(&store) {
+        Err(Error::UnknownJournalFormat) => {}
+        Err(err) => panic!("foreign magic: {err}"),
+        Ok(_) => panic!("a full wrong magic was accepted"),
+    }
 }
 
 fn checkpoint_pair(label: &str) -> (TmpDir, Store, Kernel, Oid) {

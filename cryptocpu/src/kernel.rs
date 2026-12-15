@@ -73,16 +73,20 @@ pub struct UnresolvedAuthority {
 /// `dropped_journal` is set for a lossy recovery or, when `recover` is used,
 /// the same range is returned as [`Error::JournalCorrupt`].
 ///
-/// `ignored_tail` is the number of trailing bytes skipped as a torn or
-/// zero-filled suffix. A report with `dropped_journal == None` and
-/// `ignored_tail == 0` applied the whole journal. A torn tail is not an error,
+/// `ignored_tail` is the number of journal bytes skipped as a torn header, a
+/// torn tail, or a zero-filled suffix. A report with `dropped_journal == None`
+/// and `ignored_tail == 0` applied the whole journal. A tear is not an error,
 /// but it is not a silent success: the length is here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub generation: u64,
     pub newer_rejected: Vec<RejectedFile>,
     pub dropped_journal: Option<DroppedBytes>,
-    /// Bytes at the end of the journal that were not a finished frame.
+    /// Journal bytes skipped as a torn header, a torn tail, or a zero-filled suffix.
+    ///
+    /// A torn header is a proper prefix of `JRN1`, or that prefix followed only
+    /// by zeros. Its length is the whole file. A real `JRN1` followed by a zero
+    /// tail counts only the tail.
     pub ignored_tail: u64,
     pub orphan_records: Vec<OrphanRecord>,
     /// Mid-log damage in `auth.log`. Set on a lossy recovery. `recover` returns
@@ -547,6 +551,11 @@ impl Kernel {
         self.set_slot(actor, slot, None)
     }
 
+    /// Copies the key in a node slot into `dest_slot`.
+    ///
+    /// A resume key is one-shot. Fetching it returns [`Error::NotCopyable`] and
+    /// leaves `dest_slot` unchanged, including through a sense node key.
+    /// [`move_key`](Self::move_key) can still move that single copy.
     pub fn fetch_key(
         &mut self,
         actor: Oid,
@@ -568,6 +577,9 @@ impl Kernel {
             let Some(inner) = node.slots[index] else {
                 return Err(Error::EmptySlot);
             };
+            if matches!(inner.kind, KeyKind::Resume { .. }) {
+                return Err(Error::NotCopyable);
+            }
             if rights == DataRights::Sense {
                 inner.as_sensory()
             } else {
@@ -721,6 +733,13 @@ impl Kernel {
         self.destroy_oid(key.oid)
     }
 
+    /// Calls the start key in `slot`.
+    ///
+    /// Meter allowance is spent only after that key resolves to a live,
+    /// non-sensory start key. A rejection before then costs nothing. Once the
+    /// key has resolved, the call costs one unit even if delivery fails, the
+    /// program is missing, the caller is already in a call, or the program
+    /// returns an error. [`send`](Self::send) uses the same rule.
     pub fn call(
         &mut self,
         actor: Oid,
@@ -1121,7 +1140,6 @@ impl Kernel {
         pass: &[usize],
         wants_reply: bool,
     ) -> Result<Vec<u8>> {
-        self.charge_meter(actor)?;
         let key = self.effective(self.slot_key(actor, slot)?)?;
         if key.sensory {
             return Err(Error::InsufficientRights);
@@ -1137,6 +1155,8 @@ impl Kernel {
                 })
             }
         };
+        // The start key is usable. Later failures still count as an invocation.
+        self.charge_meter(actor)?;
         let callee = key.oid;
         let passed = self.collect_pass(actor, pass)?;
         // Reject a bad delivery before opening a call frame or running the program.
