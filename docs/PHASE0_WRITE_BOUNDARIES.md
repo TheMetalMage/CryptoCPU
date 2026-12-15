@@ -4,7 +4,7 @@ Audit of every durable write in the `cryptocpu` crate. A boundary is a point whe
 
 The prototype runs in one process. A fault that returns before `sync_all` still leaves the bytes visible to a later `read` in that process. That is not a model of a power loss that drops a dirty page cache. Rows that depend on that distinction are known gaps.
 
-Counts: 24 boundaries. 12 were already covered. 8 are newly covered here. 4 remain known gaps.
+Counts: 24 boundaries. 21 are covered. 3 remain known gaps. Row 24, a torn authority-log header, is covered.
 
 | # | Boundary | Where | Status | What shows it |
 |---|---|---|---|---|
@@ -31,4 +31,4 @@ Counts: 24 boundaries. 12 were already covered. 8 are newly covered here. 4 rema
 | 21 | Authority file synced, directory not yet synced | `Store::append_auth` | Covered | `AfterAuthFsync` in the same test |
 | 22 | `auth.log` truncated for rewrite, replacement bytes not written | `Store::retain_auth_after` | Newly covered | `DuringAuthRewrite` in `auth_rewrite_crash_keeps_the_checkpointed_revocation`. The file is empty, `checkpoint` still returns the new generation, and recovery keeps the revocation from the image. |
 | 23 | `auth.log` rewrite finishes (header, kept frames, file sync, directory sync) | `Store::retain_auth_after` | Newly covered | `successful_auth_rewrite_keeps_revocation_in_the_image`. Reflected records are gone from the log, and recovery still enforces the revocation stored in the image. |
-| 24 | `auth.log` rewrite leaves a non-empty file that does not start with `AUT1` | `Store::retain_auth_after` after `File::create` | Known gap | Not injected as a passing recovery. `File::create` truncates before the new header is written. A crash that leaves a short non-empty prefix makes `scan_auth` return `UnknownJournalFormat`, and recovery does not fall back to the valid checkpoint. An empty file (row 22) does recover. Fixing the partial-header case would be a behavior change, which this audit does not make. |
+| 24 | `auth.log` rewrite leaves a non-empty file that does not start with `AUT1` | `Store::retain_auth_after` after `File::create` | Covered | A proper prefix of `AUT1`, or that prefix plus zeros, is a torn header: recovery uses the checkpoint and sets `auth_ignored_tail` to the file length. `torn_auth_header_recovers_the_checkpoint` truncates the header at every byte and injects `TornAuthHeader`. A full four-byte magic other than `AUT1` is still `UnknownJournalFormat`. |

@@ -157,7 +157,30 @@ pub(crate) fn scan_journal(bytes: &[u8]) -> Result<JournalScan> {
 }
 
 pub(crate) fn scan_auth(bytes: &[u8]) -> Result<JournalScan> {
+    if torn_auth_header(bytes) {
+        return Ok(JournalScan {
+            frames: Vec::new(),
+            dropped: None,
+            ignored_tail: bytes.len() as u64,
+        });
+    }
     scan_framed(bytes, AUTH_MAGIC)
+}
+
+/// A crash while writing `AUT1` leaves a proper prefix, or that prefix plus zeros.
+///
+/// A full four-byte magic that is not `AUT1` is a different format and stays an
+/// error. A short file that is not a prefix of `AUT1` is not a torn write of
+/// this log, so it is an error too.
+fn torn_auth_header(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.iter().all(|byte| *byte == 0) {
+        return false;
+    }
+    if bytes.len() < AUTH_MAGIC.len() {
+        return bytes == &AUTH_MAGIC[..bytes.len()];
+    }
+    (1..AUTH_MAGIC.len())
+        .any(|n| bytes.starts_with(&AUTH_MAGIC[..n]) && bytes[n..].iter().all(|byte| *byte == 0))
 }
 
 fn scan_framed(bytes: &[u8], magic: &[u8]) -> Result<JournalScan> {
@@ -324,5 +347,23 @@ mod tests {
         assert_eq!(scan.ignored_tail, 3);
         assert_eq!(scan.frames.len(), 1);
         assert_eq!(scan.frames[0].1, b"keep");
+    }
+
+    #[test]
+    fn torn_auth_header_is_ignored_and_a_full_wrong_magic_is_not() {
+        assert_eq!(scan_auth(b"A").unwrap().ignored_tail, 1);
+        assert!(scan_auth(b"A").unwrap().frames.is_empty());
+        assert_eq!(scan_auth(b"AU").unwrap().ignored_tail, 2);
+        assert_eq!(scan_auth(b"AUT").unwrap().ignored_tail, 3);
+        assert_eq!(scan_auth(b"AU\0\0").unwrap().ignored_tail, 4);
+        assert!(scan_auth(b"AUT\0\0\0").unwrap().frames.is_empty());
+        let mut complete = b"AUT1".to_vec();
+        complete.extend_from_slice(&[0, 0]);
+        let scan = scan_auth(&complete).unwrap();
+        assert!(scan.dropped.is_none());
+        assert_eq!(scan.ignored_tail, 2);
+        assert!(scan_auth(b"XXXX").is_err());
+        assert!(scan_auth(b"AUT2").is_err());
+        assert!(scan_auth(b"B").is_err());
     }
 }

@@ -3820,6 +3820,58 @@ fn successful_auth_rewrite_keeps_revocation_in_the_image() {
 }
 
 #[test]
+fn torn_auth_header_recovers_the_checkpoint() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("torn-auth");
+    kernel.create_forwarder(root, 0, 1, 2).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    kernel.disable_forwarder(root, 2, &mut store).unwrap();
+    kernel.checkpoint(&mut store).unwrap();
+    let path = tmp.0.join("auth.log");
+    let header = crate::ser::AUTH_MAGIC;
+    for n in 0..header.len() {
+        fs::write(&path, &header[..n]).unwrap();
+        let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+        assert_eq!(
+            restored.read_page(root, 2, 0, 2).unwrap_err(),
+            Error::Revoked,
+            "prefix length {n}"
+        );
+        let expect_tail = if n == 0 { 0 } else { n as u64 };
+        assert_eq!(report.auth_ignored_tail, expect_tail, "prefix length {n}");
+        assert!(report.auth_dropped.is_none(), "prefix length {n}");
+    }
+    fs::write(&path, b"AU\0\0").unwrap();
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(
+        restored.read_page(root, 2, 0, 2).unwrap_err(),
+        Error::Revoked
+    );
+    assert_eq!(report.auth_ignored_tail, 4);
+    for at in 1..header.len() {
+        let (_tmp, mut store, mut kernel, root) = checkpoint_pair("torn-auth-fault");
+        kernel.create_forwarder(root, 0, 1, 2).unwrap();
+        kernel.checkpoint(&mut store).unwrap();
+        kernel.disable_forwarder(root, 2, &mut store).unwrap();
+        store.inject_fault(FaultPoint::TornAuthHeader { at });
+        let generation = kernel.checkpoint(&mut store).unwrap();
+        assert!(store.take_retention_warning().is_some());
+        let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+        assert_eq!(restored.committed_generation(), generation);
+        assert_eq!(
+            restored.read_page(root, 2, 0, 2).unwrap_err(),
+            Error::Revoked
+        );
+        assert_eq!(report.auth_ignored_tail, at as u64);
+    }
+    fs::write(&path, b"XXXX").unwrap();
+    match Kernel::recover(&store) {
+        Err(Error::UnknownJournalFormat) => {}
+        Err(err) => panic!("foreign magic: {err}"),
+        Ok(_) => panic!("a full wrong magic was accepted"),
+    }
+}
+
+#[test]
 fn retention_dir_sync_crash_keeps_the_new_commit() {
     let (tmp, mut store, mut kernel, root) = checkpoint_pair("retain-sync");
     mark(&mut kernel, root, b"v2");
