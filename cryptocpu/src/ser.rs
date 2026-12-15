@@ -153,34 +153,43 @@ pub(crate) struct JournalScan {
 }
 
 pub(crate) fn scan_journal(bytes: &[u8]) -> Result<JournalScan> {
+    if let Some(scan) = torn_header_scan(bytes, JOURNAL_MAGIC) {
+        return Ok(scan);
+    }
     scan_framed(bytes, JOURNAL_MAGIC)
 }
 
 pub(crate) fn scan_auth(bytes: &[u8]) -> Result<JournalScan> {
-    if torn_auth_header(bytes) {
-        return Ok(JournalScan {
-            frames: Vec::new(),
-            dropped: None,
-            ignored_tail: bytes.len() as u64,
-        });
+    if let Some(scan) = torn_header_scan(bytes, AUTH_MAGIC) {
+        return Ok(scan);
     }
     scan_framed(bytes, AUTH_MAGIC)
 }
 
-/// A crash while writing `AUT1` leaves a proper prefix, or that prefix plus zeros.
+/// A crash while writing a 4-byte magic leaves a proper prefix, or that prefix plus zeros.
 ///
-/// A full four-byte magic that is not `AUT1` is a different format and stays an
-/// error. A short file that is not a prefix of `AUT1` is not a torn write of
-/// this log, so it is an error too.
-fn torn_auth_header(bytes: &[u8]) -> bool {
+/// A full four-byte magic that is not this log's magic is a different format and
+/// stays an error. A short file that is not a prefix of the magic is not a torn
+/// write of this log, so it is an error too. An empty file and an all-zero file
+/// are handled by [`scan_framed`].
+fn torn_header_scan(bytes: &[u8], magic: &[u8]) -> Option<JournalScan> {
     if bytes.is_empty() || bytes.iter().all(|byte| *byte == 0) {
-        return false;
+        return None;
     }
-    if bytes.len() < AUTH_MAGIC.len() {
-        return bytes == &AUTH_MAGIC[..bytes.len()];
+    let torn = if bytes.len() < magic.len() {
+        bytes == &magic[..bytes.len()]
+    } else {
+        (1..magic.len())
+            .any(|n| bytes.starts_with(&magic[..n]) && bytes[n..].iter().all(|byte| *byte == 0))
+    };
+    if !torn {
+        return None;
     }
-    (1..AUTH_MAGIC.len())
-        .any(|n| bytes.starts_with(&AUTH_MAGIC[..n]) && bytes[n..].iter().all(|byte| *byte == 0))
+    Some(JournalScan {
+        frames: Vec::new(),
+        dropped: None,
+        ignored_tail: bytes.len() as u64,
+    })
 }
 
 fn scan_framed(bytes: &[u8], magic: &[u8]) -> Result<JournalScan> {
@@ -365,5 +374,23 @@ mod tests {
         assert!(scan_auth(b"XXXX").is_err());
         assert!(scan_auth(b"AUT2").is_err());
         assert!(scan_auth(b"B").is_err());
+    }
+
+    #[test]
+    fn torn_journal_header_is_ignored_and_a_full_wrong_magic_is_not() {
+        assert_eq!(scan_journal(b"J").unwrap().ignored_tail, 1);
+        assert!(scan_journal(b"J").unwrap().frames.is_empty());
+        assert_eq!(scan_journal(b"JR").unwrap().ignored_tail, 2);
+        assert_eq!(scan_journal(b"JRN").unwrap().ignored_tail, 3);
+        assert_eq!(scan_journal(b"JR\0\0").unwrap().ignored_tail, 4);
+        assert!(scan_journal(b"JRN\0\0\0").unwrap().frames.is_empty());
+        let mut complete = b"JRN1".to_vec();
+        complete.extend_from_slice(&[0, 0]);
+        let scan = scan_journal(&complete).unwrap();
+        assert!(scan.dropped.is_none());
+        assert_eq!(scan.ignored_tail, 2);
+        assert!(scan_journal(b"XXXX").is_err());
+        assert!(scan_journal(b"AUT1").is_err());
+        assert!(scan_journal(b"B").is_err());
     }
 }
