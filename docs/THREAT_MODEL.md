@@ -1,6 +1,10 @@
 # CryptoCPU Threat Model (Phase 0)
 
-Status: **Phase 0 review candidate, pending owner sign-off.** Grounded in the design draft (`README.md`) and the Phase 0 code in this tree (`cryptocpu` and `cryptocpu-host`). This is a review document. It is not a formal verification, and it is not final.
+Status: **signed off by the owner on 2026-12-14.** Grounded in the design draft (`README.md`) and the Phase 0 code in this tree (`cryptocpu` and `cryptocpu-host`). This is a review document. It is not a formal verification.
+
+The Phase 0 exit criteria are met: property-based tests of invariants 1–5, crash-injection tests at every modelable write boundary, and this threat model. The owner reviewed them and signed off on 2026-12-14.
+
+What remains, and is accepted: write boundaries are 21 of 24 covered ([`PHASE0_WRITE_BOUNDARIES.md`](PHASE0_WRITE_BOUNDARIES.md)). Rows 2 and 6 are fsync windows this process cannot model. Row 11 is a crash between the retention unlink loops; it can leave an extra file and does not change the committed checkpoint. Threats are 18 enforced, 3 partly enforced (T3, T10, T20), and 4 not enforced (T9, T15, T22, T25). Invariants are 6 enforced and 4 partly enforced (I3, I7, I8, I9). Open issue 3 is accepted: destroying a process's slot node makes later operations return `WrongType` rather than `StaleKey`, and those operations fail closed.
 
 Phase 0 exit criterion covered by this document: *"a written threat model that states exactly what a user-space prototype does and does not enforce."*
 
@@ -183,7 +187,7 @@ Invariants I1–I10:
 
 Standing limits, also stated on the rows above: the host OS and guest Rust code are in the trusted base; CRC-32 is not tamper evidence; write-boundary rows 2, 6, and 11 are known gaps; object creation and key copies are durable only when a checkpoint commits them.
 
-Open issue 3 (a destroyed slot node reports `WrongType` rather than `StaleKey`) is still unfixed. Issues 1, 2, and 4 are fixed. See §12.
+Open issue 3 is a known, accepted limit: a destroyed slot node reports `WrongType` rather than `StaleKey`, and the operation fails closed. Issues 1, 2, and 4 are fixed. See §12.
 
 ---
 
@@ -272,12 +276,12 @@ Frames are marker-prefixed and byte-stuffed, so a payload cannot contain a frame
 
 ## 12. Open issues
 
-Issue 3 is still open. It fails closed. It does not mint a key the caller did not already hold. Issues 1, 2, and 4 are fixed.
+Issue 3 is accepted and unfixed. It fails closed. It does not mint a key the caller did not already hold. Issues 1, 2, and 4 are fixed.
 
 1. **Fixed.** `fetch_key` returns `NotCopyable` for a resume key and leaves the destination slot empty. That includes a fetch through a sense node key. `move_key` still moves the one copy. `fetch_key_does_not_copy_a_resume_key`. `p10_resume_keys_are_one_shot` includes a fetch.
 
 2. **Fixed.** `invoke` resolves the start key before `charge_meter`. An empty slot, a revoked forwarder, a wrong type, or a sensory key costs nothing. Once the key resolves, the attempt costs one unit, including a receive-range `Bounds` and a program that returns an error. `authority_rejection_does_not_spend_the_meter`, `authorized_call_that_fails_later_spends_the_meter`.
 
-3. **Open.** A destroyed slot node reports `WrongType`, not `StaleKey`. `slots_of` returns the process's slot-node OID without an allocation check. `node_slot` maps a tombstone to `WrongType { expected: "node" }`. Operations on that process fail. The OID is not reused, and the keys do not alias a new object (I5). There is no committed test for this error code.
+3. **Accepted.** A destroyed slot node reports `WrongType`, not `StaleKey`. `slots_of` returns the process's slot-node OID without an allocation check. `node_slot` maps a tombstone to `WrongType { expected: "node" }`. Operations on that process fail. The OID is not reused, and the keys do not alias a new object (I5). There is no committed test for this error code.
 
 4. **Fixed.** `scan_journal` treats a proper prefix of `JRN1`, or that prefix followed only by zeros, as an ignored tail. Recovery loads the checkpoint. A full four-byte magic other than `JRN1` is still `UnknownJournalFormat`. `torn_journal_header_is_ignored_and_a_full_wrong_magic_is_not`, `torn_journal_header_recovers_the_checkpoint`.

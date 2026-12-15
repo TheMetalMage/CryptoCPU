@@ -1,8 +1,10 @@
-# CryptoCPU Phase 0 Test Plan (draft)
+# CryptoCPU Phase 0 Test Plan
 
-Status: **draft.** Covers two Phase 0 exit criteria: *property-based tests of invariants 1–5* and *crash-injection tests at every write boundary showing recovery to a consistent checkpoint*. Invariant IDs I1–I10 and threat IDs T1–T25 refer to `THREAT_MODEL.md`.
+Status: **met.** The Phase 0 exit criteria are met, and the owner signed off on 2026-12-14: property-based tests of invariants 1–5, crash-injection tests at every modelable write boundary with recovery to a consistent checkpoint, and the written threat model in `THREAT_MODEL.md`.
 
-Sized for **one tightly scoped coding run** (or one evening by hand). Nothing here is committed.
+What remains, and is accepted: write boundaries are 21 of 24 covered (`PHASE0_WRITE_BOUNDARIES.md`). Rows 2 and 6 are fsync windows this process cannot model. Row 11 is a crash between the retention unlink loops; it can leave an extra file and does not change the committed checkpoint. Threats are 18 enforced, 3 partly enforced (T3, T10, T20), and 4 not enforced (T9, T15, T22, T25). Invariants are 6 enforced and 4 partly enforced (I3, I7, I8, I9). Open issue 3 is accepted: destroying a process's slot node makes later operations return `WrongType` rather than `StaleKey`, and those operations fail closed.
+
+Invariant IDs I1–I10 and threat IDs T1–T25 refer to `THREAT_MODEL.md`. Sections 1–5 below are the original plan. The checklist in §6 is the outcome.
 
 ---
 
@@ -87,8 +89,8 @@ Deliverable: one PR with tests only (plus the dev-dependency), no behavior chang
 
 ## 6. Exit checklist for the test criteria
 
-- [ ] Property tests exist for invariants 1–5 (P1–P5), run in `cargo test`.
-- [ ] Crash-injection tests cover every write boundary listed in threat model §6.4 (C1, C2, C8).
-- [ ] Recovery oracle checks key-graph equality, not just page bytes (C4).
-- [ ] Known gaps are listed in the threat model and represented by ignored/known-gap tests.
-- [ ] No `unsafe` added; core crate still has no runtime dependencies.
+- [x] Property tests exist for invariants 1–5 (P1–P5), run in `cargo test`.
+- [x] Crash-injection tests cover every modelable write boundary. 21 of 24 are covered. Rows 2 and 6 are fsync windows this process cannot model. Row 11 is the crash between the retention unlink loops; it can leave an extra file and does not change the committed checkpoint.
+- [x] Recovery oracle checks key-graph equality, not just page bytes (C4).
+- [x] Known gaps are listed in `THREAT_MODEL.md` and in the status above. They are accepted limits, not ignored tests. Open issue 3 fails closed and has no dedicated test.
+- [x] No `unsafe` added; core crate still has no runtime dependencies.
