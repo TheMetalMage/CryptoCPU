@@ -81,6 +81,8 @@ pub struct UnresolvedAuthority {
 pub struct RecoveryReport {
     pub generation: u64,
     pub newer_rejected: Vec<RejectedFile>,
+    /// Journal frames newly applied during this recovery (not already in the image).
+    pub journal_records_applied: u64,
     pub dropped_journal: Option<DroppedBytes>,
     /// Journal bytes skipped as a torn header, a torn tail, or a zero-filled suffix.
     ///
@@ -934,6 +936,7 @@ impl Kernel {
         let auth = store.read_auth()?;
         let auth_scan = ser::scan_auth(&auth)?;
         let mut orphans = Vec::new();
+        let mut applied = 0u64;
         for (offset, payload) in &scan.frames {
             match kernel.replay_record(payload) {
                 Ok(Replay::Orphan {
@@ -947,11 +950,13 @@ impl Kernel {
                         payload_len,
                     });
                 }
-                Ok(Replay::Applied | Replay::Stale) => {}
+                Ok(Replay::Applied) => applied += 1,
+                Ok(Replay::Stale) => {}
                 Err(_) => {
                     return finish_journal(
                         kernel,
                         &loaded,
+                        applied,
                         orphans,
                         (
                             Some(DroppedBytes {
@@ -976,6 +981,7 @@ impl Kernel {
                     return finish_journal(
                         kernel,
                         &loaded,
+                        applied,
                         orphans,
                         (
                             scan.dropped.map(|(start, end)| DroppedBytes {
@@ -1019,11 +1025,37 @@ impl Kernel {
         finish_journal(
             kernel,
             &loaded,
+            applied,
             orphans,
             (dropped, scan.ignored_tail),
             (auth_dropped, auth_scan.ignored_tail, unresolved),
             lossy,
         )
+    }
+
+    /// How many objects are present in the restored image, including tombstones.
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// How many live keys sit in node slots, forwarder targets, or seals.
+    pub fn live_key_count(&self) -> usize {
+        let mut count = 0;
+        for object in self.objects.values() {
+            match object {
+                Object::Node(node) => {
+                    count += node.slots.iter().filter(|slot| slot.is_some()).count();
+                }
+                Object::Forwarder(fwd) => {
+                    if fwd.target.is_some() {
+                        count += 1;
+                    }
+                }
+                Object::Seal(_) => count += 1,
+                _ => {}
+            }
+        }
+        count
     }
 
     /// Objects this domain can name by following the keys it holds.
@@ -1890,6 +1922,7 @@ enum Replay {
 fn finish_journal(
     kernel: Kernel,
     loaded: &crate::store::LoadedCheckpoint,
+    journal_records_applied: u64,
     orphan_records: Vec<OrphanRecord>,
     journal: (Option<DroppedBytes>, u64),
     auth: (Option<DroppedBytes>, u64, Vec<UnresolvedAuthority>),
@@ -1914,6 +1947,7 @@ fn finish_journal(
         RecoveryReport {
             generation: loaded.generation,
             newer_rejected: loaded.newer_rejected.clone(),
+            journal_records_applied,
             dropped_journal: dropped,
             ignored_tail,
             orphan_records,
