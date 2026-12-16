@@ -50,6 +50,8 @@ pub enum FaultPoint {
     AfterJournalFsync,
     /// Old generation files were unlinked, and the directory is not yet synced.
     BeforeRetentionDirSync,
+    /// Generation files outside the retain set were unlinked; stray partials remain.
+    BetweenRetentionUnlinkLoops,
 }
 
 /// One image recovery refused before it found a usable generation.
@@ -420,6 +422,10 @@ impl Store {
             if !keep.contains(generation) {
                 fs::remove_file(path).map_err(error::io)?;
             }
+        }
+        if self.fault == Some(FaultPoint::BetweenRetentionUnlinkLoops) {
+            self.fault = None;
+            return Err(Error::FaultInjected);
         }
         for entry in fs::read_dir(&self.dir).map_err(error::io)? {
             let entry = entry.map_err(error::io)?;

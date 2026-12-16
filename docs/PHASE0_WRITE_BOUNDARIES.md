@@ -4,7 +4,7 @@ Audit of every durable write in the `cryptocpu` crate. A boundary is a point whe
 
 The prototype runs in one process. A fault that returns before `sync_all` still leaves the bytes visible to a later `read` in that process. That is not a model of a power loss that drops a dirty page cache. Rows that depend on that distinction are known gaps.
 
-Counts: 24 boundaries. 21 are covered. 3 remain known gaps. Row 24, a torn authority-log header, is covered.
+Counts: 24 boundaries. 22 are covered. 2 remain known gaps (rows 2 and 6). Row 24, a torn authority-log header, is covered.
 
 | # | Boundary | Where | Status | What shows it |
 |---|---|---|---|---|
@@ -18,7 +18,7 @@ Counts: 24 boundaries. 21 are covered. 3 remain known gaps. Row 24, a torn autho
 | 8 | Directory sync after the `COMMIT` rename | `sync_dir` after the commit rename | Covered | `AfterCommitRename`: the new generation is what recovery reads, and the in-memory `checkpoint` call still returns an error. The success path is the last case of `c1_crash_at_each_checkpoint_write_boundary`. |
 | 9 | Retention returns before unlinking anything | `Store::retain` | Covered | `RetentionFails` in `retention_failure_does_not_fail_the_checkpoint`. The new commit stays, and older files are not deleted. |
 | 10 | Old `gen-N.bin` files and stray `*.partial` files unlinked, directory not yet synced | `Store::retain` | Newly covered | `BeforeRetentionDirSync` in `retention_dir_sync_crash_keeps_the_new_commit`. `checkpoint` returns the new generation, the warning is set, and recovery reads that generation. |
-| 11 | Crash between the generation-file unlink loop and the partial-file unlink loop | `Store::retain` | Known gap | Not injected. `COMMIT` is already synced, the committed generation is never unlinked, and recovery ignores `*.partial`. A crash here can only leave an extra partial or an extra old generation. |
+| 11 | Crash between the generation-file unlink loop and the partial-file unlink loop | `Store::retain` | Newly covered | `BetweenRetentionUnlinkLoops` in `retention_crash_between_unlink_loops_keeps_the_committed_checkpoint`. `COMMIT` stays; recovery keeps that generation even when an extra older or orphan `gen-N.bin` is left behind, and ignores leftover `*.partial`. |
 | 12 | Journal append before any new bytes | `Store::append_journal` | Newly covered | `BeforeJournalWrite` in `journal_append_faults_match_the_bytes_on_disk`. The call returns `FaultInjected`, memory does not gain the note, and recovery does not either. |
 | 13 | New `JOURNAL.log` has `JRN1` and no frame | `Store::append_journal` | Newly covered | `AfterJournalMagic` in `journal_magic_without_a_frame_recovers_no_notes`. Recovery has no notes and does not report a dropped range. A proper prefix of `JRN1`, or that prefix plus zeros, is a torn header: recovery uses the checkpoint and sets `ignored_tail` to the file length. `torn_journal_header_recovers_the_checkpoint` truncates the header at every byte. A full four-byte magic other than `JRN1` is still `UnknownJournalFormat`. |
 | 14 | Journal frame bytes written, file not yet synced | `Store::append_journal` | Newly covered | `BeforeJournalFsync` in `journal_append_faults_match_the_bytes_on_disk`. The caller sees an error and does not keep the note. Recovery keeps it only when the frame is complete on disk. |
