@@ -5019,3 +5019,24 @@ proptest! {
         let _ = root;
     }
 }
+
+/// Checked-in boot image at `IMAGE_VERSION` 4. An accidental codec change that
+/// does not bump the version fails this round-trip in CI. See `docs/FORMAT.md`.
+#[test]
+fn current_image_v4_fixture_round_trips() {
+    const FIXTURE: &[u8] = include_bytes!("../../testdata/image-v4.bin");
+    assert_eq!(&FIXTURE[0..4], b"CCPU");
+    assert_eq!(
+        u32::from_le_bytes(FIXTURE[4..8].try_into().expect("version")),
+        4,
+        "fixture must advertise image version 4"
+    );
+    let restored = Kernel::decode_image(FIXTURE).expect("current image fixture must decode");
+    assert_eq!(restored.committed_generation(), 1);
+    assert_eq!(
+        restored.encode_image(1).expect("re-encode"),
+        FIXTURE,
+        "boot image fixture must round-trip; bump IMAGE_VERSION and refresh \
+         cryptocpu/testdata/image-v4.bin if the format changed on purpose"
+    );
+}

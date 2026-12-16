@@ -22,7 +22,7 @@ Status words used below:
 
 - `cryptocpu`: a single-threaded Rust library that runs inside a host process. `#![forbid(unsafe_code)]`. It implements objects (page, node, process, space bank, meter, forwarder, sealer/unsealer, seal, journal, tombstone), kernel-protected keys in 16-slot nodes, weaken-only copy, sense downgrade, forwarders, space-bank quotas and reclamation, meters that count invocations, one-shot resume keys, full-image generation checkpoints with an atomic commit rename, a framed append-only journal with intent records, a framed authority log for `disable_forwarder` and `destroy`, and a key-graph walk (`reachable_from`, `holders_of`).
 - `cryptocpu-host`: a demo binary that runs the scripted scenario in `scenario.rs`. It adds no extra enforcement.
-- The persistent store is a directory: `gen-N.bin` (full image), `gen-N.partial`, `COMMIT` (magic, generation, CRC-32 of the image), `COMMIT.partial`, `JOURNAL.log` (framed records, magic `JRN1`), `auth.log` (framed authority records, magic `AUT1`).
+- The persistent store is a directory: `gen-N.bin` (full image), `gen-N.partial`, `COMMIT` (magic, generation, CRC-32 of the image), `COMMIT.partial`, `JOURNAL.log` (framed records, magic `JRN1`), `auth.log` (framed authority records, magic `AUT1`). On-disk version numbers and the no-migration rule are in [`FORMAT.md`](FORMAT.md).
 
 **Not in Phase 0 (design only):** per-page copy-on-write, a machine-independent IR, Wasm guests, device/network/model gateways, hardware isolation, retained-checkpoint rollback (§4.5), an invocation log, distributed capabilities.
 
