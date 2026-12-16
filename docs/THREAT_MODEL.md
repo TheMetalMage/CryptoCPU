@@ -282,6 +282,6 @@ Issue 3 is accepted and unfixed. It fails closed. It does not mint a key the cal
 
 2. **Fixed.** `invoke` resolves the start key before `charge_meter`. An empty slot, a revoked forwarder, a wrong type, or a sensory key costs nothing. Once the key resolves, the attempt costs one unit, including a receive-range `Bounds` and a program that returns an error. `authority_rejection_does_not_spend_the_meter`, `authorized_call_that_fails_later_spends_the_meter`.
 
-3. **Accepted.** A destroyed slot node reports `WrongType`, not `StaleKey`. `slots_of` returns the process's slot-node OID without an allocation check. `node_slot` maps a tombstone to `WrongType { expected: "node" }`. Operations on that process fail. The OID is not reused, and the keys do not alias a new object (I5). There is no committed test for this error code.
+3. **Accepted.** A destroyed slot node reports `WrongType`, not `StaleKey`. `slots_of` returns the process's slot-node OID without an allocation check. `node_slot` maps a tombstone to `WrongType { expected: "node" }`. Operations on that process fail. The OID is not reused, and the keys do not alias a new object (I5). `destroyed_slot_node_reports_wrong_type_not_stale_key`.
 
 4. **Fixed.** `scan_journal` treats a proper prefix of `JRN1`, or that prefix followed only by zeros, as an ignored tail. Recovery loads the checkpoint. A full four-byte magic other than `JRN1` is still `UnknownJournalFormat`. `torn_journal_header_is_ignored_and_a_full_wrong_magic_is_not`, `torn_journal_header_recovers_the_checkpoint`.
