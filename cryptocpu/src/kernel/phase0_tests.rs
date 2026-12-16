@@ -3744,6 +3744,58 @@ fn authorized_call_that_fails_later_spends_the_meter() {
     );
 }
 
+/// Open issue 3: destroying a process's slot node fails closed as `WrongType`,
+/// not `StaleKey`. The OID is not reused, so the held key cannot alias a new object.
+#[test]
+fn destroyed_slot_node_reports_wrong_type_not_stale_key() {
+    let tmp = TmpDir::new("destroyed-slot-node");
+    let mut store = Store::open(&tmp.0).unwrap();
+    let mut kernel = Kernel::boot(QUOTA);
+    let root = kernel.root();
+    kernel.register_program(1, echo_reply);
+    let agent = kernel
+        .create_process(root, 0, proc_spec(1, 1, None, 1, 2))
+        .unwrap();
+    let slots = kernel.describe_slot(root, 2).unwrap().unwrap().target;
+    kernel.copy_key(root, 2, 3, Weaken::None).unwrap();
+    kernel.destroy(root, 2, &mut store).unwrap();
+
+    assert_eq!(
+        kernel.describe_slot(agent, 0).unwrap_err(),
+        Error::WrongType { expected: "node" }
+    );
+    assert_eq!(
+        kernel.copy_key(agent, 0, 1, Weaken::None).unwrap_err(),
+        Error::WrongType { expected: "node" }
+    );
+    assert_eq!(
+        kernel.create_page(agent, 0, 1).unwrap_err(),
+        Error::WrongType { expected: "node" }
+    );
+    assert_eq!(
+        kernel.clear_slot(agent, 0).unwrap_err(),
+        Error::WrongType { expected: "node" }
+    );
+    assert_eq!(
+        kernel.call(root, 1, b"", &[]).unwrap_err(),
+        Error::WrongType { expected: "node" }
+    );
+
+    let page = kernel.create_page(root, 0, 4).unwrap();
+    let node = kernel.create_node(root, 0, 5).unwrap();
+    assert_ne!(slots, page);
+    assert_ne!(slots, node);
+    assert_ne!(slots, agent);
+    assert_eq!(
+        kernel.describe_slot(agent, 0).unwrap_err(),
+        Error::WrongType { expected: "node" }
+    );
+    assert_eq!(
+        kernel.fetch_key(root, 3, 0, 6).unwrap_err(),
+        Error::StaleKey
+    );
+}
+
 #[test]
 fn torn_journal_header_recovers_the_checkpoint() {
     let (tmp, store, _kernel, root) = checkpoint_pair("torn-jrn");
