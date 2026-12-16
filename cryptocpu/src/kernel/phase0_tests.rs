@@ -4040,6 +4040,40 @@ fn retention_dir_sync_crash_keeps_the_new_commit() {
     assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v4");
 }
 
+#[test]
+fn retention_crash_between_unlink_loops_keeps_the_committed_checkpoint() {
+    let (tmp, mut store, mut kernel, root) = checkpoint_pair("retain-between");
+    mark(&mut kernel, root, b"v2");
+    kernel.checkpoint(&mut store).unwrap();
+    mark(&mut kernel, root, b"v3");
+    kernel.checkpoint(&mut store).unwrap();
+    mark(&mut kernel, root, b"v4");
+    kernel.checkpoint(&mut store).unwrap();
+    let older = fs::read(tmp.0.join("gen-2.bin")).unwrap();
+    fs::write(tmp.0.join("stray.partial"), b"leftover").unwrap();
+
+    mark(&mut kernel, root, b"v5");
+    store.inject_fault(FaultPoint::BetweenRetentionUnlinkLoops);
+    let generation = kernel.checkpoint(&mut store).unwrap();
+    assert!(store.take_retention_warning().is_some());
+    assert_eq!(commit_generation(&tmp.0), generation);
+    assert!(tmp.0.join("stray.partial").is_file());
+    assert!(!tmp.0.join("gen-1.bin").is_file());
+
+    // Extra older and newer orphan images that must not beat COMMIT.
+    fs::write(tmp.0.join("gen-1.bin"), &older).unwrap();
+    let orphan = generation + 10;
+    fs::write(tmp.0.join(format!("gen-{orphan}.bin")), &older).unwrap();
+
+    let (restored, report) = Kernel::recover_with_report(&store).unwrap();
+    assert_eq!(restored.committed_generation(), generation);
+    assert_eq!(report.generation, generation);
+    assert_eq!(restored.read_page(root, 1, 0, 2).unwrap(), b"v5");
+    assert!(report.newer_rejected.is_empty());
+    assert!(tmp.0.join("gen-1.bin").is_file());
+    assert!(tmp.0.join(format!("gen-{orphan}.bin")).is_file());
+}
+
 fn saved_images(dir: &Path) -> (Vec<u8>, Vec<u8>) {
     (
         fs::read(dir.join("gen-1.bin")).unwrap(),
