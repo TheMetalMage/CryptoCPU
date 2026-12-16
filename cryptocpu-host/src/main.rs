@@ -97,11 +97,7 @@ fn run_verify(opts: &VerifyOpts) -> i32 {
     }
 }
 
-fn verify_store(
-    store_dir: &Path,
-    audit: Option<&Oid>,
-    out: &mut dyn Write,
-) -> Result<i32, String> {
+fn verify_store(store_dir: &Path, audit: Option<&Oid>, out: &mut dyn Write) -> Result<i32, String> {
     if !store_dir.is_dir() {
         return Err(format!("store directory missing: {}", store_dir.display()));
     }
@@ -145,11 +141,7 @@ fn print_report(out: &mut dyn Write, kernel: &Kernel, report: &RecoveryReport) -
     if report.newer_rejected.is_empty() {
         writeln!(out, "generations rejected: 0")?;
     } else {
-        writeln!(
-            out,
-            "generations rejected: {}",
-            report.newer_rejected.len()
-        )?;
+        writeln!(out, "generations rejected: {}", report.newer_rejected.len())?;
         for file in &report.newer_rejected {
             writeln!(out, "  {}: {}", file.name, file.reason)?;
         }
@@ -268,10 +260,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = env::temp_dir().join(format!(
-            "cryptocpu-host-{name}-{}-{nanos}",
-            process::id()
-        ));
+        let path = env::temp_dir().join(format!("cryptocpu-host-{name}-{}-{nanos}", process::id()));
         let _ = fs::remove_dir_all(&path);
         path
     }
@@ -306,9 +295,7 @@ mod tests {
         kernel.write_page(root, 1, 0, b"ok").unwrap();
         kernel.create_journal(root, 0, 2).unwrap();
         kernel.checkpoint(&mut store).unwrap();
-        kernel
-            .journal_note(root, 2, b"note", &mut store)
-            .unwrap();
+        kernel.journal_note(root, 2, b"note", &mut store).unwrap();
         page
     }
 
@@ -390,7 +377,13 @@ mod tests {
         let mut out = Vec::new();
         let err = verify_store(&dir, None, &mut out).unwrap_err();
         assert!(err.contains("missing"), "{err}");
-        assert_eq!(run_verify(&VerifyOpts { store: dir, audit: None }), 1);
+        assert_eq!(
+            run_verify(&VerifyOpts {
+                store: dir,
+                audit: None
+            }),
+            1
+        );
     }
 
     #[test]
